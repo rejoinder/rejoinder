@@ -1,0 +1,13 @@
+{
+  "name": "rejoinder-worker",
+  "private": true,
+  "type": "module",
+  "license": "AGPL-3.0-or-later",
+  "scripts": {
+    "build": "bash scripts/build.sh",
+    "types": "wrangler types",
+    "typecheck": "wrangler types && tsc --noEmit",
+    "dev": "bash scripts/dev.sh",
+    "deploy": "test -n \"${CLOUDFLARE_API_TOKEN:-}\" || { echo 'refusing deploy without scoped CLOUDFLARE_API_TOKEN (deploy from CI, DESIGN §4; do not run wrangler login here)' >&2; exit 1; }; node -e \"const t=require('node:fs').readFileSync('wrangler.toml','utf8'),m=[...t.matchAll(/pattern\\s*=\\s*\\\"([^\\\"]+)\\\"/g)].map(x=>x[1]);if(m.length!==1||m[0]!=='push.rejoinder.0bit.dev'){console.error('refusing deploy: unexpected routes pattern',m);process.exit(1);}\" && bash scripts/build.sh && wrangler deploy"
+  }
+}

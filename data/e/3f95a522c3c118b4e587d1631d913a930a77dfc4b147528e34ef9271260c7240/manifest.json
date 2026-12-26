@@ -1,0 +1,10 @@
+{
+  "kind": "referee",
+  "protocol": 1,
+  "file": "referee.wasm.gz",
+  "format": "crates/referee ops on abi.rs; gzipped; the directory is named by the sha256 of the uncompressed bytes",
+  "bytes": 196182,
+  "commit": "dda97ecba3624e4c21930e6a3804b071f1aa23cb",
+  "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+  "built": "crates/referee/build-wasm.sh"
+}

@@ -1,0 +1,19 @@
+{
+  "bytes": 501848,
+  "file": "open-v0.dawg.gz",
+  "for": {
+    "lexicon": {"list_sha256":"5e426a1877fff86aab8e410c9c1f3b024a1980f13001c42935e3de267c4fb45c","name":"open-v0","words":196249},
+    "tiles_sha256": "5ccfe9264074ede3fcbc5e24d9ab56f003c42511dc5fd45035906bfa6f6e70f0"
+  },
+  "format": "rules::LexiconForm::Dawg (wolges' DAWG layout; siblings in node-sharing order, not tile order), letters as codes of the tiles `for.tiles_sha256` names; gzipped; the directory is named by the sha256 of the uncompressed bytes",
+  "gzip_bytes": 348285,
+  "kind": "lexicon",
+  "licence": "MIT (Wordnik Wordlist) with notices: the lexicon's NOTICES.txt (data/lexicon/NOTICES.txt)",
+  "made": {
+    "how": "research/tools/lexicon build: rules::build_dawg (wolges build::build(DawgOnly, Wolges, Reordered), as `buildlex kwg LIST OUT --graph dawg --reordered`)",
+    "wolges": {
+      "patch_sha256": "477b2bd711000675ab6b04fd0ea61a7efe835c3aa516ff7bc0c5cbd641e67c95",
+      "rev": "a9651678db7d2713daebf5cd6acd66ead9099877"
+    }
+  }
+}

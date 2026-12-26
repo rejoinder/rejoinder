@@ -1,0 +1,13 @@
+{
+  "kind": "wordlist",
+  "file": "eff_large.txt.gz",
+  "words": 7776,
+  "meaning": "the recovery phrase's word list (DESIGN §7b): word i is index i of the phrase's 13-bit indices; add-only — never edited or re-sorted, since its order defines identities",
+  "made": {
+    "source": "https://www.eff.org/files/2016/07/18/eff_large_wordlist.txt",
+    "source_sha256": "addd35536511597a02fa0a9ff1e5284677b8883b83e986e43f15a3db996b903e",
+    "how": "the second tab-separated field of each line (the dice numbers dropped), in the file's order, each ending in a newline; gzipped; the directory is named by the sha256 of the uncompressed bytes",
+    "fetched": "2026-10-25",
+    "licence": "CC BY 3.0 US, Electronic Frontier Foundation"
+  }
+}

@@ -1,0 +1,20 @@
+[package]
+name = "referee"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+# The wasm module is built as a cdylib on demand (build-wasm.sh: `--features abi --crate-type cdylib`), so crates that
+# link the referee natively or into their own wasm get a plain rlib without our allocator and panic handler.
+[features]
+abi = []
+
+[dependencies]
+rules = { path = "../rules" }
+k256 = { version = "=0.14.0", default-features = false, features = ["schnorr", "arithmetic"] }
+chacha20 = { version = "=0.10.2", default-features = false, features = ["cipher"] }
+hkdf = { version = "=0.13.0", default-features = false }
+hmac = { version = "=0.13.0", default-features = false }
+sha2 = { version = "=0.11.1", default-features = false }

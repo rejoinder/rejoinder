@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <!--CSP-->
+  <meta name="referrer" content="no-referrer">
+  <meta name="theme-color" content="#11171c">
+  <title>Rejoinder</title>
+  <meta name="description" content="A free word game for two: play a friend by link, the bots or the daily puzzle. No account, no ads.">
+  <!-- Static Open Graph tags (DESIGN §5: an invite's fragment never reaches a link preview's crawler); vite.config.ts makes
+       the image's URL absolute on a build that names its host. -->
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Rejoinder">
+  <meta property="og:title" content="Rejoinder">
+  <meta property="og:description" content="A free word game for two. No account, no ads.">
+  <meta property="og:image" content="/og.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Rejoinder: the word REJOINDER in letter tiles on a board">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icon-192.png">
+  <link rel="apple-touch-icon" href="/icon-192.png">
+</head>
+<body>
+  <div id="root"></div>
+  <script type="module" src="/src/main.tsx"></script>
+</body>
+</html>

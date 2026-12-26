@@ -1,0 +1,30 @@
+{
+  "bytes": 361322,
+  "file": "leaves.rjl.gz",
+  "for": {
+    "lexicon": {
+      "name": "open-v0",
+      "sha256": "5e426a1877fff86aab8e410c9c1f3b024a1980f13001c42935e3de267c4fb45c"
+    },
+    "rack_size": 7,
+    "tiles_sha256": "5ccfe9264074ede3fcbc5e24d9ab56f003c42511dc5fd45035906bfa6f6e70f0"
+  },
+  "format": "engine::oracle::LEAVES_MAGIC, then a wolges klv's leave graph and an i16 residual (1/256 point) for each leave shorter than a rack less one, which engine::oracle::leave_table decodes into values (rounded to 1/8 point; leaves one tile short of a rack are the extrapolation); gzipped; the directory is named by the sha256 of the uncompressed bytes. `leaves decode` writes the plain klv for wolges' tools",
+  "gzip_bytes": 154567,
+  "kind": "leaves",
+  "leaves": 921298,
+  "made": {
+    "board": {
+      "file": "data/board.txt",
+      "sha256": "8709579979856bc0811df79dd06e035d4760b8ee8c2a7a5af2171e4c977bf352"
+    },
+    "census_boards": "4x256",
+    "how": "wolges `leave census` (empty starting leaves, then generations of self-play on the boards; leaves centred on the empty leave), csv → klv by `buildlex klv --klv 1`",
+    "preset": "tiles tiles.txt\nboard board.txt\nrules final-round\nrack-size 7\nplayers 2\nbingo-bonus 7:40\nzeros-to-end 0\npasses-to-end 0\nzeros-can-end-empty-board yes\nchallenges-are-passes no\nexchanges-are-zeros yes\nexchanges unlimited\nexchange-limit 1\nexchange-order draw-first\n",
+    "seed": "7",
+    "wolges": {
+      "patch_sha256": "c4724252994911ea4122357e08cdb4cfa1531726a94ce335f4b50ab612a556e6",
+      "rev": "a9651678db7d2713daebf5cd6acd66ead9099877"
+    }
+  }
+}

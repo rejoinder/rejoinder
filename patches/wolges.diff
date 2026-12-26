@@ -1,0 +1,920 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index f37b62b..48e2867 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -28,9 +28,12 @@ serde_json = "1.0.154"
+ shell-words = { version = "1.1.1", optional = true }
+ 
+ [target.wasm32-unknown-unknown.dependencies]
+-getrandom = { version = "0.4.3", features = ["wasm_js"] }
++getrandom = "0.4.3"
+ 
+ [features]
++# getrandom's wasm-bindgen backend (rand's SysRng in a browser). Without it a wasm32 build picks a backend by
++# `--cfg getrandom_backend` (counterplay's glue-free accounting module: "unsupported" — it never draws OS randomness).
++wasm_js = ["getrandom/wasm_js"]
+ # The interactive shell (main_shell + rlhelper) is the only consumer of the
+ # REPL crates, and those crates do not build for wasm32. Gating them keeps a
+ # default `wolges` build wasm-friendly so downstreams (wolges-wasm) can depend
+diff --git a/src/endgame.rs b/src/endgame.rs
+index bc5e4fc..18b5b78 100644
+--- a/src/endgame.rs
++++ b/src/endgame.rs
+@@ -543,6 +543,9 @@ impl<'a, N: kwg::Node, L: kwg::Node> EndgameSolver<'a, N, L> {
+         if game_config.num_players() != 2 {
+             return Err("cannot solve non-2-player endgames".into());
+         }
++        if !game_config.leftovers_count() {
++            return Err("the solver plays endgames that end when a rack runs out".into());
++        }
+         Ok(Self {
+             game_config,
+             kwg,
+diff --git a/src/game_config.rs b/src/game_config.rs
+index 19ad6a8..8b23900 100644
+--- a/src/game_config.rs
++++ b/src/game_config.rs
+@@ -6,6 +6,44 @@ use std::str::FromStr;
+ pub enum GameRules {
+     Classic,
+     Jumbled,
++    // classic words, but a rack running out does not end the game: once a play
++    // empties the bag the seats play the turns LastTurns gives (a seat holding
++    // no tiles passes), then it ends with the scores as they stand, the tiles
++    // left on racks counting nothing
++    LastTurns(LastTurns),
++}
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub enum LastTurns {
++    // the round the bag empties in is finished, then one more round: every
++    // seat moves as often as every other, the last seat last. Rounds start at
++    // seat 0
++    FinalRound,
++    // every other seat moves once, then the seat that emptied the bag
++    LastDrawer,
++}
++
++impl LastTurns {
++    // the turns still to play after the play by seat `emptier` that empties
++    // the bag
++    #[inline(always)]
++    pub fn turns_after(self, num_players: u8, emptier: u8) -> u8 {
++        match self {
++            LastTurns::FinalRound => 2 * num_players - 1 - emptier,
++            LastTurns::LastDrawer => num_players,
++        }
++    }
++}
++
++// when an exchange's tiles go back to the bag, and how many may go
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub enum ExchangeOrder {
++    // draw first, then return; no more tiles than the bag holds
++    DrawFirst,
++    // return first (the returned tiles may be drawn again); up to the whole rack
++    ReturnFirst,
++    // return first; no more tiles than the bag holds
++    ReturnFirstWithinBag,
+ }
+ 
+ pub struct StaticGameConfig {
+@@ -22,6 +60,7 @@ pub struct StaticGameConfig {
+     pub exchanges_are_zeros: bool,
+     pub exchanges_allowed_per_player: i16,
+     pub exchange_tile_limit: i16, // >= 1
++    pub exchange_order: ExchangeOrder,
+ }
+ 
+ pub enum GameConfig {
+@@ -106,6 +145,13 @@ impl GameConfig {
+         }
+     }
+ 
++    #[inline(always)]
++    pub fn exchange_order(&self) -> ExchangeOrder {
++        match self {
++            GameConfig::Static(x) => x.exchange_order,
++        }
++    }
++
+     #[inline(always)]
+     pub fn num_played_bonus(&self, num_played: u8) -> i16 {
+         match self {
+@@ -130,6 +176,13 @@ impl GameConfig {
+             GameConfig::Static(x) => &x.game_rules,
+         }
+     }
++
++    // whether the tiles left on racks count when the game ends, and a rack
++    // running out with the bag empty ends it
++    #[inline(always)]
++    pub fn leftovers_count(&self) -> bool {
++        !matches!(self.game_rules(), GameRules::LastTurns(_))
++    }
+ }
+ 
+ #[inline]
+@@ -157,6 +210,7 @@ pub fn make_catalan_game_config() -> GameConfig {
+         exchanges_are_zeros: true,
+         exchanges_allowed_per_player: i16::MAX,
+         exchange_tile_limit: 7,
++        exchange_order: ExchangeOrder::DrawFirst,
+     })
+ }
+ 
+@@ -176,6 +230,7 @@ pub fn make_jumbled_catalan_game_config() -> GameConfig {
+         exchanges_are_zeros: true,
+         exchanges_allowed_per_player: i16::MAX,
+         exchange_tile_limit: 7,
++        exchange_order: ExchangeOrder::DrawFirst,
+     })
+ }
+ 
+@@ -195,6 +250,7 @@ pub fn make_super_catalan_game_config() -> GameConfig {
+         exchanges_are_zeros: true,
+         exchanges_allowed_per_player: i16::MAX,
+         exchange_tile_limit: 7,
++        exchange_order: ExchangeOrder::DrawFirst,
+     })
+ }
+ 
+@@ -214,6 +270,7 @@ pub fn make_jumbled_super_catalan_game_config() -> GameConfig {
+         exchanges_are_zeros: true,
+         exchanges_allowed_per_player: i16::MAX,
+         exchange_tile_limit: 7,
++        exchange_order: ExchangeOrder::DrawFirst,
+     })
+ }
+ 
+@@ -233,6 +290,7 @@ pub fn make_dutch_game_config() -> GameConfig {
+         exchanges_are_zeros: true,
+         exchanges_allowed_per_player: i16::MAX,
+         exchange_tile_limit: 7,
++        exchange_order: ExchangeOrder::DrawFirst,
+     })
+ }
+ 
+@@ -252,6 +310,7 @@ pub fn make_jumbled_dutch_game_config() -> GameConfig {
+         exchanges_are_zeros: true,
+         exchanges_allowed_per_player: i16::MAX,
+         exchange_tile_limit: 7,
++        exchange_order: ExchangeOrder::DrawFirst,
+     })
+ }
+ 
+@@ -271,6 +330,7 @@ pub fn make_english_game_config() -> GameConfig {
+         exchanges_are_zeros: true,
+         exchanges_allowed_per_player: i16::MAX,
+         exchange_tile_limit: 7,
++        exchange_order: ExchangeOrder::DrawFirst,
+     })
+ }
+ 
+@@ -291,6 +351,7 @@ pub fn make_exchange_test_game_config() -> GameConfig {
+         exchanges_are_zeros: true,
+         exchanges_allowed_per_player: i16::MAX,
+         exchange_tile_limit: 1,
++        exchange_order: ExchangeOrder::DrawFirst,
+     })
+ }
+ 
+@@ -311,6 +372,7 @@ pub fn make_exchange_unsolvable_test_game_config() -> GameConfig {
+         exchanges_are_zeros: false,
+         exchanges_allowed_per_player: i16::MAX,
+         exchange_tile_limit: 1,
++        exchange_order: ExchangeOrder::DrawFirst,
+     })
+ }
+ 
+@@ -331,6 +393,7 @@ pub fn make_board_test_game_config(board_layout: board_layout::BoardLayout) -> G
+         exchanges_are_zeros: true,
+         exchanges_allowed_per_player: i16::MAX,
+         exchange_tile_limit: 7,
++        exchange_order: ExchangeOrder::DrawFirst,
+     })
+ }
+ 
+@@ -350,6 +413,7 @@ pub fn make_jumbled_english_game_config() -> GameConfig {
+         exchanges_are_zeros: true,
+         exchanges_allowed_per_player: i16::MAX,
+         exchange_tile_limit: 7,
++        exchange_order: ExchangeOrder::DrawFirst,
+     })
+ }
+ 
+@@ -370,6 +434,7 @@ pub fn make_jumbled_hex_game_config() -> GameConfig {
+         exchanges_are_zeros: true,
+         exchanges_allowed_per_player: i16::MAX,
+         exchange_tile_limit: 7,
++        exchange_order: ExchangeOrder::DrawFirst,
+     })
+ }
+ 
+@@ -389,6 +454,7 @@ pub fn make_punctured_english_game_config() -> GameConfig {
+         exchanges_are_zeros: true,
+         exchanges_allowed_per_player: i16::MAX,
+         exchange_tile_limit: 7,
++        exchange_order: ExchangeOrder::DrawFirst,
+     })
+ }
+ 
+@@ -408,6 +474,7 @@ pub fn make_jumbled_punctured_english_game_config() -> GameConfig {
+         exchanges_are_zeros: true,
+         exchanges_allowed_per_player: i16::MAX,
+         exchange_tile_limit: 7,
++        exchange_order: ExchangeOrder::DrawFirst,
+     })
+ }
+ 
+@@ -427,6 +494,7 @@ pub fn make_hong_kong_english_game_config() -> GameConfig {
+         exchanges_are_zeros: true,
+         exchanges_allowed_per_player: i16::MAX,
+         exchange_tile_limit: 9,
++        exchange_order: ExchangeOrder::DrawFirst,
+     })
+ }
+ 
+@@ -446,6 +514,7 @@ pub fn make_super_english_game_config() -> GameConfig {
+         exchanges_are_zeros: true,
+         exchanges_allowed_per_player: i16::MAX,
+         exchange_tile_limit: 7,
++        exchange_order: ExchangeOrder::DrawFirst,
+     })
+ }
+ 
+@@ -465,6 +534,7 @@ pub fn make_jumbled_super_english_game_config() -> GameConfig {
+         exchanges_are_zeros: true,
+         exchanges_allowed_per_player: i16::MAX,
+         exchange_tile_limit: 7,
++        exchange_order: ExchangeOrder::DrawFirst,
+     })
+ }
+ 
+@@ -484,6 +554,7 @@ pub fn make_french_game_config() -> GameConfig {
+         exchanges_are_zeros: true,
+         exchanges_allowed_per_player: i16::MAX,
+         exchange_tile_limit: 7,
++        exchange_order: ExchangeOrder::DrawFirst,
+     })
+ }
+ 
+@@ -503,6 +574,7 @@ pub fn make_jumbled_french_game_config() -> GameConfig {
+         exchanges_are_zeros: true,
+         exchanges_allowed_per_player: i16::MAX,
+         exchange_tile_limit: 7,
++        exchange_order: ExchangeOrder::DrawFirst,
+     })
+ }
+ 
+@@ -522,6 +594,7 @@ pub fn make_german_game_config() -> GameConfig {
+         exchanges_are_zeros: true,
+         exchanges_allowed_per_player: i16::MAX,
+         exchange_tile_limit: 7,
++        exchange_order: ExchangeOrder::DrawFirst,
+     })
+ }
+ 
+@@ -541,6 +614,7 @@ pub fn make_jumbled_german_game_config() -> GameConfig {
+         exchanges_are_zeros: true,
+         exchanges_allowed_per_player: i16::MAX,
+         exchange_tile_limit: 7,
++        exchange_order: ExchangeOrder::DrawFirst,
+     })
+ }
+ 
+@@ -560,6 +634,7 @@ pub fn make_norwegian_game_config() -> GameConfig {
+         exchanges_are_zeros: true,
+         exchanges_allowed_per_player: i16::MAX,
+         exchange_tile_limit: 7,
++        exchange_order: ExchangeOrder::DrawFirst,
+     })
+ }
+ 
+@@ -579,6 +654,7 @@ pub fn make_jumbled_norwegian_game_config() -> GameConfig {
+         exchanges_are_zeros: true,
+         exchanges_allowed_per_player: i16::MAX,
+         exchange_tile_limit: 7,
++        exchange_order: ExchangeOrder::DrawFirst,
+     })
+ }
+ 
+@@ -600,6 +676,7 @@ pub fn make_polish_game_config() -> GameConfig {
+         exchanges_are_zeros: false,
+         exchanges_allowed_per_player: 3,
+         exchange_tile_limit: 7,
++        exchange_order: ExchangeOrder::DrawFirst,
+     })
+ }
+ 
+@@ -619,6 +696,7 @@ pub fn make_jumbled_polish_game_config() -> GameConfig {
+         exchanges_are_zeros: false,
+         exchanges_allowed_per_player: 3,
+         exchange_tile_limit: 7,
++        exchange_order: ExchangeOrder::DrawFirst,
+     })
+ }
+ 
+@@ -638,6 +716,7 @@ pub fn make_slovene_game_config() -> GameConfig {
+         exchanges_are_zeros: true,
+         exchanges_allowed_per_player: i16::MAX,
+         exchange_tile_limit: 7,
++        exchange_order: ExchangeOrder::DrawFirst,
+     })
+ }
+ 
+@@ -657,6 +736,7 @@ pub fn make_jumbled_slovene_game_config() -> GameConfig {
+         exchanges_are_zeros: true,
+         exchanges_allowed_per_player: i16::MAX,
+         exchange_tile_limit: 7,
++        exchange_order: ExchangeOrder::DrawFirst,
+     })
+ }
+ 
+@@ -677,6 +757,7 @@ pub fn make_spanish_game_config() -> GameConfig {
+         exchanges_are_zeros: true,
+         exchanges_allowed_per_player: i16::MAX,
+         exchange_tile_limit: 1,
++        exchange_order: ExchangeOrder::DrawFirst,
+     })
+ }
+ 
+@@ -696,6 +777,7 @@ pub fn make_jumbled_spanish_game_config() -> GameConfig {
+         exchanges_are_zeros: true,
+         exchanges_allowed_per_player: i16::MAX,
+         exchange_tile_limit: 1,
++        exchange_order: ExchangeOrder::DrawFirst,
+     })
+ }
+ 
+@@ -715,6 +797,7 @@ pub fn make_swedish_game_config() -> GameConfig {
+         exchanges_are_zeros: true,
+         exchanges_allowed_per_player: i16::MAX,
+         exchange_tile_limit: 7,
++        exchange_order: ExchangeOrder::DrawFirst,
+     })
+ }
+ 
+@@ -734,6 +817,7 @@ pub fn make_jumbled_swedish_game_config() -> GameConfig {
+         exchanges_are_zeros: true,
+         exchanges_allowed_per_player: i16::MAX,
+         exchange_tile_limit: 7,
++        exchange_order: ExchangeOrder::DrawFirst,
+     })
+ }
+ 
+@@ -899,6 +983,7 @@ impl Options<'_> {
+                 None => preset.exchanges_allowed_per_player,
+             },
+             exchange_tile_limit: self.exchange_limit.unwrap_or(preset.exchange_tile_limit),
++            exchange_order: ExchangeOrder::DrawFirst,
+         });
+         game_config.check_parts()?;
+         game_config.check_scores()?;
+@@ -910,12 +995,14 @@ impl GameConfig {
+     // a game as text: one "key value" a line, each of these keys once -- tiles
+     // NAME|FILE (a bundled alphabet, or a file like src/alphabets/*), board
+     // NAME|FILE (a bundled board layout, or a board file), rules
+-    // classic|jumbled, rack-size N, players N, bingo-bonus TILES:POINTS,... (or
+-    // none), such as 7:50, zeros-to-end N and passes-to-end N (the turns in a
+-    // row that end a game, 0 for never), zeros-can-end-empty-board yes|no,
++    // classic|jumbled|final-round|last-drawer (GameRules::LastTurns), rack-size
++    // N, players N, bingo-bonus TILES:POINTS,... (or none), such as 7:50,
++    // zeros-to-end N and passes-to-end N (the turns in a row that end a game, 0
++    // for never), zeros-can-end-empty-board yes|no,
+     // challenges-are-passes yes|no, exchanges-are-zeros yes|no, exchanges
+     // N|unlimited (each player's) and exchange-limit N (the fewest tiles the
+-    // bag holds for an exchange). A line starting with # is a comment and a
++    // bag holds for an exchange), and optionally exchange-order
++    // draw-first|return-first|return-first-within-bag (ExchangeOrder). A line starting with # is a comment and a
+     // blank line is ignored. A FILE is what read_file returns for it.
+     #[inline]
+     pub fn new_static_from_text(
+@@ -942,7 +1029,11 @@ impl GameConfig {
+             game_rules: match take(&mut values, "rules")? {
+                 "classic" => GameRules::Classic,
+                 "jumbled" => GameRules::Jumbled,
+-                rules => return_error!(format!("{rules:?} is not classic or jumbled")),
++                "final-round" => GameRules::LastTurns(LastTurns::FinalRound),
++                "last-drawer" => GameRules::LastTurns(LastTurns::LastDrawer),
++                rules => return_error!(format!(
++                    "{rules:?} is not classic, jumbled, final-round or last-drawer"
++                )),
+             },
+             alphabet,
+             board_layout,
+@@ -956,6 +1047,14 @@ impl GameConfig {
+             exchanges_are_zeros: yes_no(take(&mut values, "exchanges-are-zeros")?)?,
+             exchanges_allowed_per_player: parse_exchanges(take(&mut values, "exchanges")?)?,
+             exchange_tile_limit: number("exchange-limit", take(&mut values, "exchange-limit")?)?,
++            exchange_order: match values.remove("exchange-order") {
++                None | Some("draw-first") => ExchangeOrder::DrawFirst,
++                Some("return-first") => ExchangeOrder::ReturnFirst,
++                Some("return-first-within-bag") => ExchangeOrder::ReturnFirstWithinBag,
++                Some(order) => return_error!(format!(
++                    "{order:?} is not draw-first, return-first or return-first-within-bag"
++                )),
++            },
+         });
+         if let Some(key) = values.keys().next() {
+             return_error!(format!("{key} is not a preset key"));
+@@ -1188,6 +1287,8 @@ mod tests {
+             match gc.game_rules() {
+                 GameRules::Classic => "classic",
+                 GameRules::Jumbled => "jumbled",
++                GameRules::LastTurns(LastTurns::FinalRound) => "final-round",
++                GameRules::LastTurns(LastTurns::LastDrawer) => "last-drawer",
+             },
+             gc.rack_size(),
+             if bonuses.is_empty() {
+@@ -1214,10 +1315,13 @@ mod tests {
+     fn same_game_config(a: &GameConfig, b: &GameConfig) -> bool {
+         let (alphabet, other_alphabet) = (a.alphabet(), b.alphabet());
+         let (board_layout, other_board_layout) = (a.board_layout(), b.board_layout());
+-        matches!(
++        (matches!(
+             (a.game_rules(), b.game_rules()),
+             (GameRules::Classic, GameRules::Classic) | (GameRules::Jumbled, GameRules::Jumbled)
+-        ) && alphabet.len() == other_alphabet.len()
++        ) || matches!(
++            (a.game_rules(), b.game_rules()),
++            (GameRules::LastTurns(x), GameRules::LastTurns(y)) if x == y
++        )) && alphabet.len() == other_alphabet.len()
+             && (0..alphabet.len()).all(|tile| {
+                 alphabet.of_board(tile) == other_alphabet.of_board(tile)
+                     && alphabet.freq(tile) == other_alphabet.freq(tile)
+diff --git a/src/game_state.rs b/src/game_state.rs
+index a04f362..b3c2b75 100644
+--- a/src/game_state.rs
++++ b/src/game_state.rs
+@@ -46,6 +46,10 @@ pub struct GameState {
+     pub turn: u8,
+     pub zero_turns: u16,
+     pub pass_turns: u16,
++    // under GameRules::LastTurns, the turns still to play once the bag is
++    // empty: set by the play that empties it, one less after each turn. A
++    // position that starts with an empty bag sets it itself
++    pub last_turns: u8,
+ }
+ 
+ impl Clone for GameState {
+@@ -58,6 +62,7 @@ impl Clone for GameState {
+             turn: self.turn,
+             zero_turns: self.zero_turns,
+             pass_turns: self.pass_turns,
++            last_turns: self.last_turns,
+         }
+     }
+ 
+@@ -69,6 +74,7 @@ impl Clone for GameState {
+         self.turn.clone_from(&source.turn);
+         self.zero_turns.clone_from(&source.zero_turns);
+         self.pass_turns.clone_from(&source.pass_turns);
++        self.last_turns = source.last_turns;
+     }
+ }
+ 
+@@ -92,6 +98,7 @@ impl GameState {
+             turn: 0,
+             zero_turns: 0,
+             pass_turns: 0,
++            last_turns: 0,
+         }
+     }
+ 
+@@ -106,6 +113,7 @@ impl GameState {
+         self.turn = 0;
+         self.zero_turns = 0;
+         self.pass_turns = 0;
++        self.last_turns = 0;
+     }
+ 
+     #[inline(always)]
+@@ -180,6 +188,7 @@ impl GameState {
+         rng: &mut R,
+         play: &movegen::Play,
+     ) -> error::Returns<()> {
++        let bag_was_empty = self.bag.is_empty();
+         let current_player = &mut self.players[self.turn as usize];
+         match play {
+             movegen::Play::Exchange { tiles } => {
+@@ -188,12 +197,19 @@ impl GameState {
+                     self.zero_turns += 1;
+                 } else {
+                     use_tiles(&mut current_player.rack, tiles.iter().copied())?;
++                    let return_first =
++                        game_config.exchange_order() != game_config::ExchangeOrder::DrawFirst;
++                    if return_first {
++                        self.bag.put_back(rng, tiles);
++                    }
+                     self.bag.replenish(
+                         &mut current_player.rack,
+                         game_config.rack_size() as usize,
+                         self.turn as usize,
+                     );
+-                    self.bag.put_back(rng, tiles);
++                    if !return_first {
++                        self.bag.put_back(rng, tiles);
++                    }
+                     self.pass_turns = 0;
+                     current_player.num_exchanges += 1;
+                     if game_config.exchanges_are_zeros() {
+@@ -242,6 +258,13 @@ impl GameState {
+                 self.pass_turns = 0;
+             }
+         }
++        if let game_config::GameRules::LastTurns(last_turns) = game_config.game_rules() {
++            if bag_was_empty {
++                self.last_turns = self.last_turns.saturating_sub(1);
++            } else if self.bag.is_empty() {
++                self.last_turns = last_turns.turns_after(self.players.len() as u8, self.turn);
++            }
++        }
+         Ok(())
+     }
+ 
+@@ -256,6 +279,10 @@ impl GameState {
+             self.pass_turns = 0;
+         }
+         self.zero_turns += 1;
++        if self.bag.is_empty() && !game_config.leftovers_count() {
++            // a turn all the same: it uses up one of the last turns
++            self.last_turns = self.last_turns.saturating_sub(1);
++        }
+     }
+ 
+     #[inline(always)]
+@@ -284,6 +311,23 @@ impl GameState {
+         game_config: &game_config::GameConfig,
+         final_scores: &mut [i32],
+     ) -> error::Returns<CheckGameEnded> {
++        if !game_config.leftovers_count() {
++            // the turns still owed: none, or all of them by seats holding no tiles (passes that change nothing)
++            let num_players = self.players.len();
++            let owed_by_empty = (1..=self.last_turns as usize)
++                .all(|k| self.players[(self.turn as usize + k) % num_players].rack.is_empty());
++            let ended = if self.bag.is_empty() && (self.last_turns == 0 || owed_by_empty) {
++                CheckGameEnded::PlayedOut
++            } else if self.scoreless_turns_ended(game_config) {
++                CheckGameEnded::ZeroScores
++            } else {
++                return Ok(CheckGameEnded::NotEnded);
++            };
++            for (i, player) in self.players.iter().enumerate() {
++                final_scores[i] = player.score;
++            }
++            return Ok(ended);
++        }
+         if self.current_player().rack.is_empty() {
+             for (i, player) in self.players.iter().enumerate() {
+                 final_scores[i] = player.score;
+diff --git a/src/main_auto.rs b/src/main_auto.rs
+index a1d8be7..98c9dd6 100644
+--- a/src/main_auto.rs
++++ b/src/main_auto.rs
+@@ -366,7 +366,7 @@ fn do_it<N: kwg::Node + Sync>(
+ 
+                 let plays2;
+                 let plays = if match &board_snapshot.game_config.game_rules() {
+-                    game_config::GameRules::Classic => true,
++                    game_config::GameRules::Classic | game_config::GameRules::LastTurns(_) => true,
+                     game_config::GameRules::Jumbled => false,
+                 } {
+                     let plays1 = move_generator.plays.clone();
+@@ -442,7 +442,7 @@ fn do_it<N: kwg::Node + Sync>(
+             }
+ 
+             if match &board_snapshot.game_config.game_rules() {
+-                game_config::GameRules::Classic => false,
++                game_config::GameRules::Classic | game_config::GameRules::LastTurns(_) => false,
+                 game_config::GameRules::Jumbled => false,
+             } {
+                 let leave_scale = if let move_filter::GenMoves::Tilt { tilt, .. } = filtered_movegen
+diff --git a/src/main_endgame.rs b/src/main_endgame.rs
+index 7f22821..7aa4778 100644
+--- a/src/main_endgame.rs
++++ b/src/main_endgame.rs
+@@ -1346,7 +1346,7 @@ fn build_pruned_kwg(
+     words: &[bites::Bites],
+ ) -> error::Returns<bites::Bites> {
+     match game_config.game_rules() {
+-        game_config::GameRules::Classic => build::build(
++        game_config::GameRules::Classic | game_config::GameRules::LastTurns(_) => build::build(
+             build::BuildContent::Gaddawg,
+             build::BuildLayout::Wolges,
+             build::BuildOrder::Sorted,
+diff --git a/src/main_leave.rs b/src/main_leave.rs
+index d162dda..3a2fb2a 100644
+--- a/src/main_leave.rs
++++ b/src/main_leave.rs
+@@ -2959,6 +2959,9 @@ const fn census_mix64(mut z: u64) -> u64 {
+ 
+ #[inline]
+ fn endgame_leave_value(game_config: &game_config::GameConfig, tally: &[u8]) -> i32 {
++    if !game_config.leftovers_count() {
++        return 0;
++    }
+     let alphabet = game_config.alphabet();
+     let held: i32 = tally
+         .iter()
+@@ -2970,6 +2973,9 @@ fn endgame_leave_value(game_config: &game_config::GameConfig, tally: &[u8]) -> i
+ 
+ #[inline]
+ fn play_out_bonus(game_config: &game_config::GameConfig, unseen_tally: &[u8], rack: &[u8]) -> i32 {
++    if !game_config.leftovers_count() {
++        return 0;
++    }
+     let alphabet = game_config.alphabet();
+     let mut left: i32 = unseen_tally
+         .iter()
+@@ -4719,7 +4725,7 @@ fn discover_playability<N: kwg::Node + Sync + Send, L: kwg::Node + Sync + Send>(
+         move_loss: Default::default(),
+     }));
+     let batch_size = match game_config.game_rules() {
+-        game_config::GameRules::Classic => 100,
++        game_config::GameRules::Classic | game_config::GameRules::LastTurns(_) => 100,
+         game_config::GameRules::Jumbled => 1,
+     };
+ 
+@@ -5946,6 +5952,8 @@ fn census_one_board<N: kwg::Node, L: kwg::Node>(
+             BoardPhase::Opening =>
+                 "a vowel on a danger star costs the opening penalty; leaves from the table",
+             BoardPhase::Midgame => "score plus the leave table",
++            BoardPhase::Endgame if !game_config.leftovers_count() =>
++                "no leave table: what is kept counts nothing, and going out earns nothing",
+             BoardPhase::Endgame =>
+                 "no leave table: going out is worth twice what the opponent holds",
+         },
+diff --git a/src/move_picker.rs b/src/move_picker.rs
+index cabd6ae..b85a0d0 100644
+--- a/src/move_picker.rs
++++ b/src/move_picker.rs
+@@ -714,7 +714,8 @@ fn winning_out(
+     game_state: &game_state::GameState,
+     plays: &[movegen::ValuedMove],
+ ) -> Option<usize> {
+-    if !game_state.bag.is_empty() || game_state.players.len() != 2 {
++    if !game_state.bag.is_empty() || game_state.players.len() != 2 || !game_config.leftovers_count()
++    {
+         return None;
+     }
+     let mover = game_state.turn as usize;
+@@ -739,7 +740,7 @@ fn one_in_the_bag(
+     fewest: usize,
+ ) -> Option<usize> {
+     let bag = game_state.bag.len();
+-    if !(2..=game_config.rack_size() as usize).contains(&bag) {
++    if !(2..=game_config.rack_size() as usize).contains(&bag) || !game_config.leftovers_count() {
+         return None;
+     }
+     let leaves_one = |m: &movegen::ValuedMove| tiles_placed(&m.play) + 1 == bag;
+@@ -910,10 +911,13 @@ impl<'a, N: kwg::Node, L: kwg::Node> OutInTwo<'a, N, L> {
+         game_state: &'a game_state::GameState,
+         scratch: &mut Scratch,
+     ) -> Option<Self> {
+-        if !game_state.bag.is_empty() || game_state.players.len() != 2 {
++        let game_config = board_snapshot.game_config;
++        if !game_state.bag.is_empty()
++            || game_state.players.len() != 2
++            || !game_config.leftovers_count()
++        {
+             return None;
+         }
+-        let game_config = board_snapshot.game_config;
+         let dim = game_config.board_layout().dim();
+         let area = dim.rows as usize * dim.cols as usize;
+         if area > SQUARE_WORDS * 64 {
+diff --git a/src/movegen.rs b/src/movegen.rs
+index 6037f1d..f275dd6 100644
+--- a/src/movegen.rs
++++ b/src/movegen.rs
+@@ -716,7 +716,7 @@ impl WorkingBuffer {
+     ) -> bool {
+         if !matches!(
+             board_snapshot.game_config.game_rules(),
+-            game_config::GameRules::Classic
++            game_config::GameRules::Classic | game_config::GameRules::LastTurns(_)
+         ) {
+             return false;
+         }
+@@ -815,7 +815,8 @@ impl WorkingBuffer {
+         self.dirty_cols = dirty_cols;
+         self.num_tiles_in_bag =
+             bag_count_from_board(board_snapshot.game_config, self.num_tiles_on_board);
+-        let play_out_bonus = if self.num_tiles_in_bag <= 0 {
++        let leftovers_count = board_snapshot.game_config.leftovers_count();
++        let play_out_bonus = if self.num_tiles_in_bag <= 0 && leftovers_count {
+             2 * ((0u8..)
+                 .zip(self.rack_tally.iter().take(alphabet.len() as usize))
+                 .map(|(tile, &num)| {
+@@ -846,7 +847,19 @@ impl WorkingBuffer {
+             }
+         }
+ 
+-        if self.num_tiles_in_bag <= 0 {
++        if self.num_tiles_in_bag <= 0 && !leftovers_count {
++            // the tiles kept count nothing and going out earns nothing: a
++            // leave without the table is worth 0
++            self.multi_leaves.init(
++                &self.rack_tally,
++                board_snapshot.klv,
++                false,
++                adjust_leave_value,
++            );
++            self.best_leave_values.clear();
++            self.best_leave_values
++                .resize(self.num_tiles_on_rack as usize + 1, 0);
++        } else if self.num_tiles_in_bag <= 0 {
+             self.multi_leaves.init(
+                 &self.rack_tally,
+                 board_snapshot.klv,
+@@ -925,7 +938,7 @@ impl WorkingBuffer {
+         }
+         self.used_letters_tally.clear();
+         match board_snapshot.game_config.game_rules() {
+-            game_config::GameRules::Classic => {}
++            game_config::GameRules::Classic | game_config::GameRules::LastTurns(_) => {}
+             game_config::GameRules::Jumbled => {
+                 self.used_letters_tally.resize(alphabet.len() as usize, 0);
+             }
+@@ -1321,14 +1334,16 @@ fn gen_cross_set<'a, N: kwg::Node, L: kwg::Node>(
+     used_letters_tally: &'a mut [u8],
+ ) {
+     match board_snapshot.game_config.game_rules() {
+-        game_config::GameRules::Classic => gen_classic_cross_set(
+-            board_snapshot,
+-            board_strip,
+-            cross_sets,
+-            output_strider,
+-            cross_set_buffer,
+-            cached_cross_sets,
+-        ),
++        game_config::GameRules::Classic | game_config::GameRules::LastTurns(_) => {
++            gen_classic_cross_set(
++                board_snapshot,
++                board_strip,
++                cross_sets,
++                output_strider,
++                cross_set_buffer,
++                cached_cross_sets,
++            )
++        }
+         game_config::GameRules::Jumbled => gen_jumbled_cross_set(
+             board_snapshot,
+             board_strip,
+@@ -2091,10 +2106,13 @@ fn leave_value_of<L: kwg::Node>(
+     leave_idx: u32,
+     num_tiles_in_bag: i16,
+     play_out_bonus: i32,
+-    alphabet: &alphabet::Alphabet,
++    game_config: &game_config::GameConfig,
+ ) -> i32 {
++    let alphabet = game_config.alphabet();
+     if multi_leaves.is_dense() {
+         multi_leaves.leave_value(leave_idx)
++    } else if num_tiles_in_bag <= 0 && !game_config.leftovers_count() {
++        0
+     } else if num_tiles_in_bag <= 0 {
+         let is_played_out = rack_tally.iter().all(|&count| count == 0);
+         if is_played_out {
+@@ -2172,7 +2190,7 @@ fn gen_classic_place_moves_lean<
+                 acc.leave_idx,
+                 env.params.num_tiles_in_bag,
+                 env.params.play_out_bonus,
+-                env.alphabet,
++                env.params.board_snapshot.game_config,
+             )
+         };
+         debug_assert!(
+@@ -2920,7 +2938,7 @@ fn gen_classic_place_moves<
+                 leave_idx,
+                 env.params.num_tiles_in_bag,
+                 env.params.play_out_bonus,
+-                env.alphabet,
++                env.params.board_snapshot.game_config,
+             );
+             #[cfg(debug_assertions)]
+             macro_rules! covered {
+@@ -3320,7 +3338,7 @@ fn gen_jumbled_place_moves<
+             acc.leave_idx,
+             env.params.num_tiles_in_bag,
+             env.params.play_out_bonus,
+-            env.alphabet,
++            env.params.board_snapshot.game_config,
+         );
+         (env.params.callback)(
+             env.idx_left,
+@@ -3560,7 +3578,7 @@ fn gen_place_moves_lean<
+     left_bounds: &'a [i32],
+ ) {
+     match params.board_snapshot.game_config.game_rules() {
+-        game_config::GameRules::Classic => {
++        game_config::GameRules::Classic | game_config::GameRules::LastTurns(_) => {
+             gen_classic_place_moves_lean(params, single_tile_plays, left_bounds)
+         }
+         game_config::GameRules::Jumbled => gen_jumbled_place_moves(params, single_tile_plays),
+@@ -3578,10 +3596,12 @@ fn gen_place_moves<
+     single_tile_plays: bool,
+ ) {
+     match params.board_snapshot.game_config.game_rules() {
+-        game_config::GameRules::Classic => match params.board_snapshot.anagrams {
+-            Some(held) => gen_classic_place_moves(params, held, single_tile_plays),
+-            None => gen_classic_place_moves_lean(params, single_tile_plays, &[]),
+-        },
++        game_config::GameRules::Classic | game_config::GameRules::LastTurns(_) => {
++            match params.board_snapshot.anagrams {
++                Some(held) => gen_classic_place_moves(params, held, single_tile_plays),
++                None => gen_classic_place_moves_lean(params, single_tile_plays, &[]),
++            }
++        }
+         game_config::GameRules::Jumbled => gen_jumbled_place_moves(params, single_tile_plays),
+     }
+ }
+@@ -4824,12 +4844,17 @@ fn kurnia_gen_exchange_moves<
+     if working_buffer.num_tiles_in_bag >= board_snapshot.game_config.exchange_tile_limit()
+         && num_exchanges_by_this_player < board_snapshot.game_config.exchanges_allowed_per_player()
+     {
++        // the most tiles an exchange may return: up to the rack when they go back first
++        let max_exchange = match board_snapshot.game_config.exchange_order() {
++            game_config::ExchangeOrder::ReturnFirst => board_snapshot.game_config.rack_size() as usize,
++            _ => working_buffer.num_tiles_in_bag as usize,
++        };
+         if multi_leaves.is_dense() {
+             multi_leaves.kurnia_gen_exchange_moves_unconditionally(
+                 found_exchange_move,
+                 &mut working_buffer.rack_tally,
+                 &mut working_buffer.exchange_buffer,
+-                working_buffer.num_tiles_in_bag as usize,
++                max_exchange,
+             );
+         } else {
+             klv::MultiLeaves::gen_exchange_moves_via_klv(
+@@ -4837,7 +4862,7 @@ fn kurnia_gen_exchange_moves<
+                 found_exchange_move,
+                 &mut working_buffer.rack_tally,
+                 &mut working_buffer.exchange_buffer,
+-                working_buffer.num_tiles_in_bag as usize,
++                max_exchange,
+             );
+         }
+     }
+diff --git a/src/play_scorer.rs b/src/play_scorer.rs
+index af4a7e2..acc94e5 100644
+--- a/src/play_scorer.rs
++++ b/src/play_scorer.rs
+@@ -43,6 +43,11 @@ impl PlayScorer {
+                     return Ok(None);
+                 } else if game_state.bag.len() < game_config.exchange_tile_limit() as usize {
+                     return_error!("not enough tiles to allow exchanges".into());
++                } else if tiles.len() > game_state.bag.len()
++                    && game_config.exchange_order() != game_config::ExchangeOrder::ReturnFirst
++                {
++                    // the generator offers no more than the bag holds either
++                    return_error!("cannot exchange more tiles than the bag holds".into());
+                 }
+ 
+                 let alphabet = game_config.alphabet();
+@@ -291,7 +296,7 @@ impl PlayScorer {
+         play: &movegen::Play,
+     ) -> bool {
+         match board_snapshot.game_config.game_rules() {
+-            game_config::GameRules::Classic => {
++            game_config::GameRules::Classic | game_config::GameRules::LastTurns(_) => {
+                 let checker = self.classic_words_checker(board_snapshot);
+                 self.words_all(board_snapshot, play, checker)
+             }
+@@ -324,7 +329,7 @@ impl PlayScorer {
+         save_invalid_word: impl FnMut(&[u8]),
+     ) {
+         match board_snapshot.game_config.game_rules() {
+-            game_config::GameRules::Classic => {
++            game_config::GameRules::Classic | game_config::GameRules::LastTurns(_) => {
+                 let checker = self.classic_words_checker(board_snapshot);
+                 let checker = self.collect_invalid_words(checker, save_invalid_word);
+                 self.words_all(board_snapshot, play, checker)
+@@ -474,7 +479,9 @@ impl PlayScorer {
+         };
+ 
+         let mut recounted_equity = recounted_score;
+-        if game_state.bag.is_empty() {
++        if game_state.bag.is_empty() && !game_config.leftovers_count() {
++            // what is kept counts nothing, and going out earns nothing
++        } else if game_state.bag.is_empty() {
+             // empty bag, do not add leave.
+             if self.rack_tally.iter().any(|&count| count != 0) {
+                 let kept_tiles_worth = (0u8..)
+diff --git a/src/simmer.rs b/src/simmer.rs
+index da0d367..b8b1162 100644
+--- a/src/simmer.rs
++++ b/src/simmer.rs
+@@ -359,7 +359,9 @@ impl<R: rand::Rng + SeedableRng + CopyState> Simmer<R> {
+         // if the cap is reached with the bag empty and the game not over, each
+         // player keeps their rack to the end and draws nothing, so value it as
+         // the generator values a rack it keeps, not by the leave table
+-        if self.game_state.bag.is_empty() {
++        if self.game_state.bag.is_empty() && !game_config.leftovers_count() {
++            self.last_seen_leave_values.iter_mut().for_each(|m| *m = 0);
++        } else if self.game_state.bag.is_empty() {
+             let alphabet = game_config.alphabet();
+             for (value, player) in self
+                 .last_seen_leave_values

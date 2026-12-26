@@ -1,0 +1,35 @@
+{
+  "checked": "2026-10-25",
+  "relays": [
+    {
+      "op": "relay.minibolt.info",
+      "sw": "nostr-rs-relay",
+      "url": "wss://relay.minibolt.info"
+    },
+    {
+      "op": "relay.ditto.pub",
+      "sw": "ditto-relay",
+      "url": "wss://relay.ditto.pub"
+    },
+    {
+      "op": "nos.lol",
+      "sw": "strfry",
+      "url": "wss://nostr.mom"
+    },
+    {
+      "op": "relay.primal.net",
+      "sw": "strfry",
+      "url": "wss://relay.primal.net"
+    },
+    {
+      "op": "nostr.oxtr.dev",
+      "sw": "strfry",
+      "url": "wss://nostr.oxtr.dev"
+    },
+    {
+      "op": "relay.nostr.net",
+      "sw": "strfry",
+      "url": "wss://relay.nostr.net"
+    }
+  ]
+}

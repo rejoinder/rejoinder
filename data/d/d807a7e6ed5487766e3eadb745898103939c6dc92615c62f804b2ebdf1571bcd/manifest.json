@@ -1,0 +1,38 @@
+{
+  "kind": "tiers",
+  "file": "open-v0.tiers.bin.gz",
+  "format": "a byte per word of the bots’ vocabulary, in its order: the index of the first of `tiers` that the word’s line in the familiarity list is before (`tiers.length` past them all); a rung’s list is the words of tier at most its own (`rungs`: each one’s tier and the sha256 of its list); gzipped; the directory is named by the sha256 of the uncompressed bytes",
+  "tiers": [
+    10000,
+    30000,
+    55000,
+    100000
+  ],
+  "rungs": {
+    "fam10": {
+      "tier": 0,
+      "hash": "5c866d46b63fb5653859e7b7ca1a0f9feabe2f570184d0b0054d240992dca0fa"
+    },
+    "fam30": {
+      "tier": 1,
+      "hash": "0421288ed8b1ae241d41b9318aaa3e2b2650429067019d51343cb59c9ddeb8c6"
+    },
+    "fam55": {
+      "tier": 2,
+      "hash": "19e7c399a8bb9027b43798cd9cbdec1eee9cb43c262cf33eccce056c13e4d208"
+    },
+    "fam100": {
+      "tier": 3,
+      "hash": "25868715e1e0eb9f65e49e383bb4dad7e215950b8732c11193d95021b2898068"
+    }
+  },
+  "for": {
+    "lexicon": {
+      "name": "open-v0",
+      "bots_sha256": "778d1db44849201e89d8b311a56b3cebcf7baa5c0c90e7458ab73f14dc390d6c",
+      "familiar_sha256": "39c89df7869fa0cd259712234a5ea047e5f019156f5b77862236cd7c63be0770"
+    }
+  },
+  "licence": "CC BY-SA 4.0: derived from open-v0.familiar.txt.gz, ranked with wordfreq’s data (the lexicon’s NOTICES.txt)",
+  "made": "app/scripts/lexicon.mjs"
+}

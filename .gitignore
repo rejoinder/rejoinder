@@ -1,0 +1,12 @@
+/target
+node_modules
+/app/dist
+/app/src/wasm-pkg
+/result
+/research/**/.*.iter*.md
+.direnv
+*.save
+/research/harness/work
+/research/harness/*/target
+/vendor
+/.wrangler

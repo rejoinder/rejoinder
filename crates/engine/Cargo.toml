@@ -1,0 +1,21 @@
+[package]
+name = "engine"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+# wasm: cargo rustc -p engine --lib --release --target wasm32-unknown-unknown --crate-type cdylib, then wasm-bindgen.
+# The accounting module (DESIGN §6b, pinned by hash): build-accounting.sh, `--no-default-features --features abi`.
+[features]
+default = ["bindgen"]
+bindgen = ["dep:wasm-bindgen", "wolges/wasm_js"]
+abi = []
+
+[dependencies]
+rules = { path = "../rules", features = ["wolges"] }
+wolges.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = { version = "=0.2.129", optional = true }

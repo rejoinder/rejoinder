@@ -1,0 +1,9 @@
+{
+  "kind": "accounting",
+  "file": "accounting.wasm.gz",
+  "format": "crates/engine/src/accounting.rs ops on abi.rs; gzipped; the directory is named by the sha256 of the uncompressed bytes",
+  "bytes": 515074,
+  "commit": "f8b5af6cbfafb5abfff42d59427555591032d287",
+  "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+  "built": "crates/engine/build-accounting.sh"
+}

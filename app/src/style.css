@@ -1,0 +1,256 @@
+/* Atkinson Hyperlegible Next (OFL, self-hosted from @fontsource: DESIGN §8), the two weights the app uses, woff2 only
+   (every browser that runs the service worker reads it; the precache takes no woff copies). */
+@font-face { font-family: 'Atkinson Hyperlegible Next'; font-style: normal; font-display: swap; font-weight: 400;
+  src: url('../node_modules/@fontsource/atkinson-hyperlegible-next/files/atkinson-hyperlegible-next-latin-400-normal.woff2') format('woff2'); }
+@font-face { font-family: 'Atkinson Hyperlegible Next'; font-style: normal; font-display: swap; font-weight: 700;
+  src: url('../node_modules/@fontsource/atkinson-hyperlegible-next/files/atkinson-hyperlegible-next-latin-700-normal.woff2') format('woff2'); }
+/* Hidden until main.tsx confirms we are not framed (clickjacking defence without frame-ancestors). */
+html:not(.top) body { display: none; }
+
+:root {
+  color-scheme: light dark;
+  /* Our own palette (DESIGN §1): slate and copper — not Scrabble's premium colours or beige tiles, not Crossplay's
+     yellow / green / blue / purple. */
+  --bg: #11171c; --fg: #ecf0f2; --muted: #9aa6ae; --card: #1b232a; --line: #2c3740; --accent: #f08a4b; --on-accent: #1a0d04; --warn: #e0a43a; --bad: #e86a64;
+  --tile: #e6eaed; --tile-fg: #182128; --tile-blank: #5c6770;
+  font-family: 'Atkinson Hyperlegible Next', system-ui, sans-serif; font-size: 16px; line-height: 1.4;
+}
+@media (prefers-color-scheme: light) {
+  :root { --bg: #f5f6f7; --fg: #182128; --muted: #5b6770; --card: #ffffff; --line: #d9dee2; --accent: #b4500f; --on-accent: #ffffff; --warn: #8f5a00; --bad: #b8322c;
+    --tile: #33414c; --tile-fg: #ffffff; --tile-blank: #b9c5cd; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); }
+main { max-width: 760px; margin: 0 auto; padding: 16px; }
+header { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
+header h1 { font-size: 1.3rem; margin: 0; flex: 1; }
+header a, a { color: var(--accent); }
+/* (A 32-character name without a space, a chat line, a link: wrapped anywhere rather than past a 360 px screen.) */
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; margin: 10px 0; overflow-wrap: anywhere; }
+.row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.muted { color: var(--muted); font-size: 0.9rem; }
+.banner { border-color: var(--warn); }
+.ok { color: var(--accent); } .warn { color: var(--warn); } .bad { color: var(--bad); }
+button { font: inherit; padding: 8px 14px; border-radius: 6px; border: 1px solid var(--line); background: var(--card); color: var(--fg); cursor: pointer; }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+button:disabled { opacity: 0.5; cursor: default; }
+input, select { font: inherit; padding: 8px; border-radius: 6px; border: 1px solid var(--line); background: var(--card); color: var(--fg); min-height: 40px; }
+select { cursor: pointer; }
+label.field { display: block; font-size: 0.85rem; color: var(--muted); margin-bottom: 4px; }
+.card > :first-child { margin-top: 0; } .card > :last-child { margin-bottom: 0; }
+.card h2 { font-size: 1.1rem; margin: 0 0 8px; }
+.card p { margin: 8px 0; }
+h3.section { font-size: 0.95rem; color: var(--muted); font-weight: 600; margin: 18px 0 4px; }
+/* A card that is a link (a game, the daily puzzle, an accept): one block, its text in the card's colours, an arrow. */
+a.card { display: block; position: relative; padding-right: 32px; text-decoration: none; color: inherit; }
+a.card::after { content: '›'; position: absolute; right: 14px; top: 50%; transform: translateY(-50%); font-size: 1.4rem; color: var(--muted); }
+.turn { color: var(--accent); font-weight: 600; }
+input.wide { width: 100%; }
+table { border-collapse: collapse; width: 100%; font-size: 0.82rem; }
+td, th { text-align: left; padding: 3px 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
+.plain { text-decoration: none; color: inherit; }
+.gap-top { margin-top: 8px; }
+.paces button { flex: 1 1 auto; }
+.paces select { flex: 1 1 100%; max-width: 100%; }
+#name { width: 100%; }
+p.big { font-size: 1.15rem; font-weight: 600; margin: 4px 0; }
+table.moves td:last-child { font-size: 0.78rem; color: var(--muted); }
+header a { font-size: 0.85rem; }
+
+/* Board (DESIGN §8): sized to the viewport, ~24 px cells on a 390 px phone; premium squares carry text labels. */
+/* Only what can be dragged takes over the touch: the page still scrolls from anywhere else. */
+.board-wrap { user-select: none; -webkit-user-select: none; }
+.board { touch-action: manipulation; }
+.rack .tile, .sq .tile.fresh { touch-action: none; }
+.board { display: grid; gap: 1px; background: var(--line); border: 1px solid var(--line); width: min(100%, 560px); margin: 0 auto; aspect-ratio: 1; }
+.sq { position: relative; background: var(--card); display: flex; align-items: center; justify-content: center; aspect-ratio: 1; cursor: pointer; min-width: 0; }
+/* (Labels at full strength: at 7–11 px they need WCAG AA's 4.5:1 on every premium, in both schemes.) */
+.sq .prem { font-size: clamp(7px, 2.2vw, 11px); font-weight: 700; }
+/* Premiums (DESIGN §1, §8: colour-blind-safe, labelled): letter premiums in copper, word premiums in teal, each darker
+   (light scheme) or brighter (dark scheme) as it multiplies more — copper against teal is the orange/blue-green pair
+   protan, deutan and tritan vision all keep apart, with the label besides. Neither Scrabble's light blue, dark blue,
+   pink or red nor Crossplay's yellow, green, blue or purple. */
+/* (Dark unless the system asks for light, as :root.) */
+.sq.l2 { background: #4a3021; } .sq.l3 { background: #87481f; } .sq.l4 { background: #bd5619; color: #fff; }
+.sq.w2 { background: #21433e; } .sq.w3 { background: #2d6b61; } .sq.w4 { background: #348276; color: #fff; }
+@media (prefers-color-scheme: light) {
+  .sq.l2 { background: #f5dcc6; } .sq.l3 { background: #e39a62; } .sq.l4 { background: #9c430d; }
+  .sq.w2 { background: #9fd0c6; } .sq.w3 { background: #4f9e92; } .sq.w4 { background: #1c5a52; }
+}
+.sq.star .prem { font-size: clamp(10px, 3vw, 16px); }
+.sq.cur { outline: 2px dashed currentColor; outline-offset: -2px; }
+.sq.cur::after { content: '→'; position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-size: clamp(12px, 3.6vw, 18px); font-weight: 700; color: currentColor; }
+.sq.cur.down::after { content: '↓'; }
+.sq.drop { outline: 3px solid var(--accent); outline-offset: -3px; }
+.tile { display: flex; align-items: center; justify-content: center; position: relative; width: 100%; height: 100%; border-radius: 3px;
+  background: var(--tile); color: var(--tile-fg); font-weight: 700; font-size: clamp(11px, 3.6vw, 20px); border: 0; padding: 0; }
+.tile sub { position: absolute; right: 1px; bottom: 0; font-size: 0.45em; font-weight: 600; }
+/* A blank's letter: lighter and slanted (not the accent, which marks moves). */
+.tile.blank { color: var(--tile-blank); font-style: italic; }
+/* The last move: a copper bar along the tile's top (a shape, not colour alone; clear of the value at the foot). */
+.tile.arrived { box-shadow: inset 0 0.24em 0 var(--accent); }
+.tile.anim { animation: arrive 0.45s ease-out both; }
+/* (Reduced motion: the arrival stays highlighted, without the movement.) */
+@media (prefers-reduced-motion: reduce) { .tile.anim { animation: none; } }
+.tile.fresh { box-shadow: inset 0 0 0 3px var(--accent), 0 2px 4px rgba(0, 0, 0, 0.3); transform: translateY(-1px); }
+@keyframes arrive { from { transform: translateY(-60%) scale(1.4); opacity: 0; } to { transform: none; opacity: 1; } }
+.rack { display: flex; gap: 4px; justify-content: center; margin: 10px auto 6px; max-width: 420px; }
+.rack .tile { width: 13%; max-width: 48px; aspect-ratio: 1; height: auto; font-size: clamp(16px, 5vw, 24px); cursor: grab; }
+.rack .tile.sel { outline: 3px solid var(--accent); transform: translateY(-4px); }
+.rack .tile.lifted { opacity: 0.35; }
+.rack .slot { width: 13%; max-width: 48px; aspect-ratio: 1; border-radius: 3px; border: 1px dashed var(--line); }
+.tile.ghost { box-shadow: 0 4px 10px rgba(0, 0, 0, 0.35); opacity: 1; }
+@media (max-width: 480px) {
+  main { padding: 8px; }
+  .card:has(.board) { padding: 8px 4px; }
+  .board .tile sub { font-size: 0.4em; }
+  .sq .prem { font-weight: 800; }
+  .board-actions button { min-height: 44px; }
+}
+.board-actions .spacer { flex: 1; }
+.tile.ghost { position: fixed; left: 0; top: 0; width: 36px; height: 36px; will-change: transform; pointer-events: none; z-index: 10; opacity: 0.9; font-size: 22px; }
+button.link { border: 0; background: none; color: var(--accent); padding: 0; text-decoration: underline; }
+button.link.muted { color: var(--muted); }
+ol.phrase { columns: 2; font-size: 1.15rem; font-weight: 600; padding: 10px 10px 10px 36px; border: 1px dashed var(--line); border-radius: 6px; margin: 8px 0; }
+ol.phrase li { margin: 2px 0; }
+label.check { display: flex; gap: 10px; align-items: center; min-height: 44px; }
+label.check input { width: 22px; height: 22px; min-height: 0; flex: none; }
+header nav { display: flex; gap: 14px; align-items: baseline; }
+header nav a.here { font-weight: 700; text-decoration: none; }
+.small { font-size: 0.8rem; }
+a.button { display: inline-block; padding: 8px 14px; border-radius: 6px; border: 1px solid var(--line); text-decoration: none; color: var(--fg); }
+.sq:focus-visible { outline: 3px solid var(--accent); outline-offset: -3px; z-index: 1; }
+.blank-pick { margin-top: 8px; padding: 8px; border: 1px solid var(--line); border-radius: 6px; }
+.blank-pick .letters { display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px; margin: 6px 0; }
+.blank-pick .letters button { min-height: 40px; padding: 0; font-weight: 700; }
+.center { text-align: center; }
+.scorebar { display: flex; justify-content: space-between; align-items: baseline; font-weight: 600; margin-bottom: 4px; }
+.exchange .tile { width: 40px; height: 40px; }
+.card.game { padding: 8px; }
+.status { display: block; font-size: 1.05rem; color: var(--fg); font-weight: 600; margin: 4px 0; min-height: 2.7em; }
+.lastmove { margin: 2px 0 6px; color: var(--fg); font-size: 1rem; }
+p.resign button.link { color: var(--bad, #b3261e); }
+.legend { text-align: center; margin: 4px 0; }
+p.resign { text-align: right; margin: 14px 0 0; }
+button.primary:disabled { opacity: 1; background: var(--line); color: var(--muted); border-color: var(--line); }
+.contents { display: contents; }
+
+/* Bigger screens (DESIGN §8: tablets, unfolded foldables, desktops): the board as large as the screen allows. */
+main:has(.card.game) { max-width: 1240px; }
+
+/* Landscape: the rack and the turn's controls beside the board. */
+@media (min-width: 700px) and (min-aspect-ratio: 5/4) {
+  .card.game .rack { justify-content: flex-start; margin: 10px 0; }
+  .card.game .rack .tile, .card.game .rack .slot { width: 50px; font-size: 26px; }
+}
+/* Everywhere: Play is the one big button, on its own row under the others; Resign well away from it. */
+.card.game .board-actions .spacer { display: none; }
+.card.game .board-actions .play { flex: 1 1 100%; min-height: 48px; font-size: 1.1rem; }
+.card.game p.resign { margin-top: 36px; }
+p.resign button.link, header nav a { display: inline-block; min-height: 44px; line-height: 44px; padding: 0 8px; }
+@media (max-width: 480px) {
+  main:has(.card.game) { padding: 4px 2px; }
+  .card.game { padding: 0; border: 0; background: none; box-shadow: none; }
+  /* (Text outside the board's side column — the puzzle's heading, turn line and results, the back link — as far in.) */
+  .card.game .side, .card.game > h2, .card.game > p, .card.game > .puzzle-done, main:has(.card.game) > .back { padding: 0 6px; }
+}
+.card.game .board-actions { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+.card.game .board-actions > button { padding-left: 2px; padding-right: 2px; min-height: 44px; }
+.card.game .board-actions .play { grid-column: 1 / -1; }
+.scorebar { display: grid; grid-template-columns: 1fr auto 1fr; gap: 6px; margin: 8px 0 4px; }
+.scorebar > :last-child { text-align: right; }
+.card.game .status { margin: 10px 0; }
+.card.game p.resign { margin-top: 20px; }
+@media (max-width: 480px) { header { padding: 0 8px; } }
+@media (max-width: 480px) { .card.game .board-actions > button { font-size: 0.9rem; } }
+/* The blank's letter and the exchange open over the rack, never below the fold. */
+.blank-pick, .card.game .exchange { position: fixed; left: 0; right: 0; bottom: 0; z-index: 20; background: var(--card); border-top: 1px solid var(--line);
+  padding: 12px 12px calc(12px + env(safe-area-inset-bottom)); box-shadow: 0 -4px 16px rgba(0, 0, 0, 0.25); margin: 0; border-radius: 12px 12px 0 0; }
+@media (max-width: 480px) { .card.game .scorebar { margin-top: 2px; } .card.game .lastmove { margin: 0 0 4px; font-size: 0.92rem; } }
+/* Phones: every line of the turn on one line, so the board keeps its height and Play stays on screen. */
+.scorebar > * { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+@media (max-width: 480px) {
+  header { min-height: 36px; margin-bottom: 2px; }
+  header h1 { font-size: 1.1rem; margin: 0; }
+  .card.game .lastmove { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; font-size: 0.86rem; line-height: 1.25; }
+  .card.game .status { min-height: 1.4em; margin: 6px 0; font-size: 0.98rem; }
+  .card.game .rack { margin: 6px auto 4px; }
+}
+.unseen { font-size: 0.95rem; line-height: 1.6; word-spacing: 0.3em; }
+ol.history { max-height: 240px; overflow: auto; padding-left: 22px; margin: 4px 0; }
+details summary { min-height: 40px; line-height: 40px; cursor: pointer; }
+li.missed { font-weight: 600; }
+/* Letters, values and labels sized to the cell, whatever the board's size (DESIGN §8): the board is a size
+   container; 1cqi = 1% of its width, a cell ≈ 6.6cqi. */
+.board { container-type: inline-size; }
+.board .tile { font-size: 4.3cqi; }
+.board .tile sub { font-size: 1.9cqi; right: 0.3cqi; bottom: 0; }
+.sq .prem { font-size: 2.1cqi; }
+.sq.star .prem { font-size: 3.6cqi; }
+@media (max-width: 480px) { .board .tile sub { font-size: 1.9cqi; } }
+/* Notches and home indicators (viewport-fit=cover). */
+main { padding-left: max(8px, env(safe-area-inset-left)); padding-right: max(8px, env(safe-area-inset-right)); padding-bottom: env(safe-area-inset-bottom); }
+.back { display: inline-block; min-height: 40px; line-height: 40px; text-decoration: none; }
+p.skill { font-weight: 600; margin: 4px 0; }
+/* The board's width is set from the room left (Board.tsx fit); the side column keeps a readable width. */
+.card.game .side { max-width: 460px; margin: 0 auto; }
+@media (min-width: 700px) and (min-aspect-ratio: 5/4) {
+  .card.game .board-wrap { display: grid; grid-template-columns: auto minmax(300px, 400px); gap: 20px; align-items: start; justify-content: center; }
+  .card.game .board { margin: 0; }
+  /* (Its track, not its widest line: a long name's nowrap line is cut with an ellipsis, not pushed past the screen.) */
+  .card.game .side { max-width: none; margin: 0; min-width: 0; }
+}
+.tile.ghost[hidden] { display: none; }
+/* Fixed heights: the rack and Play don't move between turns. */
+.card.game .lastmove { min-height: 2.5em; }
+.card.game .status { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-height: 1.4em; }
+p.notice { white-space: pre-wrap; font-size: 0.82rem; color: var(--muted); }
+/* Phones, in a game: the back link is the header (every pixel of height goes to the board). */
+@media (max-width: 480px) { main:has(.card.game) > header { display: none; } .back { min-height: 32px; line-height: 32px; } }
+@media (max-height: 500px) { main:has(.card.game) > header { display: none; } }
+/* "Copied — paste it into your chat": where the share sheet doesn't exist (desktop Linux, Firefox). */
+.toast { position: fixed; left: 50%; bottom: 16px; transform: translateX(-50%); margin: 0; padding: 8px 14px; border-radius: 6px;
+  background: var(--fg); color: var(--bg); z-index: 20; max-width: 90vw; }
+/* High contrast (DESIGN §8): the system's "more contrast" setting or Settings' switch (main.tsx sets html.hc) — pure
+   black and white, heavier lines, premiums told by label and a solid outline as well as lightness (word premiums: a
+   double frame and a white fill, letter premiums a single frame; after them focus, the drop target and the typing
+   cursor stay visible on every square). */
+html.hc { --bg: #000; --fg: #fff; --muted: #e6e6e6; --card: #000; --line: #fff; --accent: #ffb27a; --on-accent: #000;
+    --tile: #fff; --tile-fg: #000; --tile-blank: #444; --bad: #ff9a94; --warn: #ffd27a; }
+html.hc button.primary:disabled { background: #000; color: #bdbdbd; border: 2px dashed #bdbdbd; }
+html.hc .card, html.hc button, html.hc input, html.hc select { border-width: 2px; }
+html.hc .sq { outline: 1px solid #fff; }
+html.hc .sq.l2, html.hc .sq.l3, html.hc .sq.l4, html.hc .sq.w2, html.hc .sq.w3, html.hc .sq.w4 { background: #000; color: #fff; font-weight: 700; outline: 2px solid #fff; outline-offset: -3px; }
+html.hc .sq.w2, html.hc .sq.w3, html.hc .sq.w4 { background: #fff; color: #000; outline-style: double; outline-width: 4px; outline-color: #000; }
+html.hc .tile.arrived { box-shadow: inset 0 0.3em 0 var(--accent); }
+html.hc .muted { color: var(--muted); }
+html.hc .sq:focus-visible, html.hc .sq.drop { outline: 4px solid var(--accent); outline-offset: -4px; }
+html.hc .sq.cur { outline: 3px dashed var(--accent); outline-offset: -3px; }
+/* (On the white word premiums the accent ring would all but vanish: black there, solid or dashed against their double.) */
+html.hc .sq.w2:focus-visible, html.hc .sq.w3:focus-visible, html.hc .sq.w4:focus-visible, html.hc .sq.w2.drop, html.hc .sq.w3.drop,
+html.hc .sq.w4.drop, html.hc .sq.w2.cur, html.hc .sq.w3.cur, html.hc .sq.w4.cur { outline-color: #000; }
+/* (Classes, not inline styles: the production CSP is style-src 'self'.) */
+input.narrow { width: 5em; }
+video.scan { width: 100%; max-width: 320px; }
+
+/* Long hex (a sealed deal's commitment and secret): copyable, wrapped anywhere. */
+code.wrap { word-break: break-all; user-select: all; }
+
+/* The two- and three-letter word lists: tappable words with room between them. */
+.twos { display: flex; flex-wrap: wrap; gap: 0.25rem 0.75rem; }
+.twos button.link { padding: 0.35rem 0.1rem; min-height: 2rem; text-decoration: none; }
+
+/* Friend chat (Chat.tsx): a compact card under the board; its summary one line (her newest unseen message). */
+details.chat > summary { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.chat-lines { list-style: none; padding: 0; margin: 6px 0; max-height: 180px; overflow-y: auto; }
+.chat-lines:empty { margin: 0; }
+.chat-lines li { margin: 4px 0; }
+.chat-lines li.mine { color: var(--muted); }
+.presets { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.presets button { padding: 6px 10px; font-size: 0.9rem; min-height: 40px; }
+input.chat-input { flex: 1 1 10em; min-width: 0; }
+
+/* A friend game's clock line, under its last move (NetBoard). */
+.clock { margin: 0 0 6px; }
+/* The game's status card when there's nothing to say (App.tsx GameView). */
+.status-card:empty { display: none; }

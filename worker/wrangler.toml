@@ -1,0 +1,83 @@
+name = "rejoinder-push"
+main = "src/index.ts"
+# Keep <= the flake's workerd version (1.20261006.1) so local dev doesn't silently fall back to an older date.
+compatibility_date = "2026-10-06"
+workers_dev = false
+preview_urls = false
+send_metrics = false
+
+routes = [
+  { pattern = "push.rejoinder.0bit.dev", custom_domain = true }
+]
+
+# Keep console.log errors visible in production while omitting automatic invocation logs (URLs, IPs, headers) and
+# redacting query strings so signed ?auth= tokens are never logged (DESIGN §1).
+[observability]
+enabled = true
+redact_query_string = true
+
+[observability.logs]
+enabled = true
+invocation_logs = false
+
+# Pin traces off explicitly so a future compatibility_date bump cannot auto-enable outbound `url.full` push-endpoint capture.
+[observability.traces]
+enabled = false
+
+[[durable_objects.bindings]]
+name = "HUB"
+class_name = "Hub"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Hub"]
+
+# Approximate per-location rate limits at entry, before any Durable Object call (DESIGN §4).
+[[ratelimits]]
+name = "RL_IP"
+namespace_id = "424201"
+simple = { limit = 120, period = 60 }
+
+[[ratelimits]]
+name = "RL_REG"
+namespace_id = "424202"
+simple = { limit = 30, period = 60 }
+
+[[ratelimits]]
+name = "RL_TOPIC"
+namespace_id = "424203"
+simple = { limit = 30, period = 10 }
+
+[[ratelimits]]
+name = "RL_KEY"
+namespace_id = "424204"
+simple = { limit = 30, period = 60 }
+
+[[ratelimits]]
+name = "RL_IP48"
+namespace_id = "424205"
+simple = { limit = 360, period = 60 }
+
+[[ratelimits]]
+name = "RL_PUB"
+namespace_id = "424206"
+simple = { limit = 30, period = 60 }
+
+[secrets]
+required = ["VAPID_KEY", "IP_TAG_KEY"]
+
+[vars]
+ORIGINS = "https://rejoinder.0bit.dev"
+VAPID_SUBJECT = "https://rejoinder.0bit.dev"
+# Empty in production; declared here so `.dev.vars` overrides load alongside `[secrets].required` in local dev.
+DEV_PUSH = ""
+BUDGET_SCALE = ""
+# Secrets & deploy token (never committed; deploy from CI, DESIGN §4):
+#   CLOUDFLARE_API_TOKEN — custom token with Account › Workers Scripts:Edit ONLY (set CLOUDFLARE_ACCOUNT_ID; NEVER use
+#                          the "Edit Cloudflare Workers" template and NEVER grant Workers Routes or DNS permissions).
+#                          Protect like the Pages deploy token: non-interactive `wrangler deploy` sends DNS override
+#                          flags for `routes` hostnames.
+#   VAPID_KEY  — P-256 private JWK (`node scripts/vapid.mjs --out /path/vapid.env`; back up offline, off dev machines and separate from DO exports)
+#   IP_TAG_KEY — 32 random hex bytes for daily IP-cap hashing (write directly to a 0600 file, e.g.
+#                `(umask 077; node -e "console.log('IP_TAG_KEY=' + require('crypto').randomBytes(32).toString('hex'))" > /path/ip.env)`; never back up)
+# First deploy must pass `--secrets-file`; later CI deploys verify remote secrets exist without holding IP_TAG_KEY.

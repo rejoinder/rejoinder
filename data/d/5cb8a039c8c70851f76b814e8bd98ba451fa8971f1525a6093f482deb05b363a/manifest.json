@@ -1,0 +1,25 @@
+{
+  "bytes": 157244,
+  "days": 1096,
+  "file": "puzzles.bin.gz",
+  "first": "2026-12-25",
+  "first_day": 20812,
+  "format": "engine::puzzle, version 1; gzipped; the directory is named by the sha256 of the uncompressed bytes",
+  "gzip_bytes": 72135,
+  "kind": "puzzles",
+  "lexicon": {
+    "graph_sha256": "2ef5d3d9d8b08d236ea67cde3e231bbc5ac4284305b60084a160709e2d4ad781",
+    "name": "open-v0"
+  },
+  "made": {
+    "board_sha256": "8709579979856bc0811df79dd06e035d4760b8ee8c2a7a5af2171e4c977bf352",
+    "bots_sha256": "778d1db44849201e89d8b311a56b3cebcf7baa5c0c90e7458ab73f14dc390d6c",
+    "leaves_sha256": "4fd4a6f9f1a95ff8121df52b55e87d5244362316c81d174ddac1a89de776df80",
+    "wolges": {
+      "patch_sha256": "c4724252994911ea4122357e08cdb4cfa1531726a94ce335f4b50ab612a556e6",
+      "rev": "a9651678db7d2713daebf5cd6acd66ead9099877"
+    }
+  },
+  "ruleset": "e5668463fcff6de98be9b64863c90726f1c86a62f0116842f5022c099eace15b",
+  "seq": 1
+}

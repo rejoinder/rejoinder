@@ -1,0 +1,6 @@
+wss://nostr.mom	nos.lol	strfry
+wss://nostr.oxtr.dev	nostr.oxtr.dev	strfry
+wss://relay.ditto.pub	relay.ditto.pub	ditto-relay
+wss://relay.minibolt.info	relay.minibolt.info	nostr-rs-relay
+wss://relay.nostr.net	relay.nostr.net	strfry
+wss://relay.primal.net	relay.primal.net	strfry
