@@ -19,7 +19,7 @@ export const muteKey = (who: string) => 'mute:' + who;
 /** A line as it may travel and show: no control or bidi-override characters, one line, at most CHAT_MAX characters and
  *  what fits a note's payload. */
 export function chatText(s: string): string {
-  let cps = [...s.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g, ' ').replace(/\s+/g, ' ').trim()].slice(0, CHAT_MAX);
+  let cps = [...s.replace(/[\u0000-\u001f\u007f-\u009f\u200b\u200c\u200e\u200f\u202a-\u202e\u2060-\u206f\ufeff]|\u200d(?!\p{Extended_Pictographic})/gu, ' ').replace(/\s+/g, ' ').trim()].slice(0, CHAT_MAX);
   while (cps.length && encodeLen({ c: cps.join('') }) > 512) cps = cps.slice(0, -1);
   return cps.join('').trim();
 }

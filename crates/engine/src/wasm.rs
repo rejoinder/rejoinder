@@ -1,9 +1,7 @@
-//! wasm-bindgen surface for page workers: bots on any position, local (bot) games, luck of any finished game's
-//! transcript, and building a word graph (human games' previews are the referee's). The bots, previews and local games
-//! are not consensus; human games' luck (`Bots.game_luck`) is, so DESIGN §4/§6b want it from a module pinned by hash
-//! with its leaves (the leave table's hash checked before use, which nothing here does yet) — not this build, which is
-//! always the latest. Until then a finished game's luck can change when the engine or the leaves change.
-use crate::{Bot, Choice, Engine, LUCK_SAMPLES, LocalGame, Rng, Valued};
+//! wasm-bindgen surface for page workers: review (`Bots`), local (bot) games (`Local`), daily puzzle (`Puzzle`),
+//! handicap suggestion, and building movegen word graphs. Never consensus: draw luck and even-luck steering run in the
+//! pinned glue-free accounting module (`accounting.rs`).
+use crate::{Bot, Choice, Engine, LocalGame, Rng, Valued};
 use rules::{Lexicon, Move, Rules, TileSet, Transcript};
 use std::sync::Arc;
 use wasm_bindgen::prelude::*;
@@ -40,24 +38,6 @@ impl From<Choice> for Chosen {
     }
 }
 
-/// Each draw's luck (see `oracle::Oracle::game_luck`): drawing seat and millipoints. `Local.luck` also gives each
-/// seat's summed bot sampling luck (`sampling`, millipoints; 0 for a human seat).
-#[wasm_bindgen(getter_with_clone)]
-pub struct Luck {
-    pub seats: Vec<u8>,
-    pub millipoints: Vec<f64>,
-    pub sampling: Vec<f64>,
-}
-
-fn luck(engine: &mut Engine, t: &Transcript, seed: u64) -> Result<Luck, JsError> {
-    let draws = engine.oracle().game_luck(t, LUCK_SAMPLES, seed).map_err(js("luck"))?;
-    Ok(Luck {
-        seats: draws.iter().map(|d| d.0).collect(),
-        millipoints: draws.iter().map(|d| d.1 as f64).collect(),
-        sampling: vec![0.0, 0.0],
-    })
-}
-
 fn parse_bot(bot: &str) -> Result<Bot, JsError> {
     Bot::parse(bot).ok_or_else(|| JsError::new("bot: static, softmaxTAU[/TOP] or limitedLEN/SKIP/LINES[g]"))
 }
@@ -65,9 +45,6 @@ fn parse_bot(bot: &str) -> Result<Bot, JsError> {
 #[wasm_bindgen]
 pub struct Bots {
     engine: Engine,
-    /// Even luck in friend games: per game (its luck key) the transcript and the settled draws' values `steer` last
-    /// saw, the most recent few games kept.
-    steer_cache: Vec<([u8; 32], Transcript, ([i64; 2], usize))>,
 }
 
 #[wasm_bindgen]
@@ -77,7 +54,7 @@ impl Bots {
     #[wasm_bindgen(constructor)]
     pub fn new(ruleset: &[u8], kwg: &[u8], bot_kwg: Option<Vec<u8>>, leaves: &[u8]) -> Result<Bots, JsError> {
         let rules = Rules::decode(ruleset).map_err(js("ruleset"))?;
-        Ok(Bots { engine: Engine::new(Arc::new(rules), kwg, bot_kwg.as_deref(), leaves, false).map_err(js("tables"))?, steer_cache: Vec::new() })
+        Ok(Bots { engine: Engine::new(Arc::new(rules), kwg, bot_kwg.as_deref(), leaves, false).map_err(js("tables"))? })
     }
 
     /// For review and hints (DESIGN §3): the best static move overall, then the best from the bots' words.
@@ -91,56 +68,11 @@ impl Bots {
         Ok(vec![overall, best(self.engine.bots())])
     }
 
-    /// Even luck's choice bit for a friend game's next draw (DESIGN §6b; page-side, unverified): whether the mover,
-    /// playing `mv` (a `rules::Move`; `exchanged`: an exchange's tiles) after `transcript` (both racks' history as the
-    /// referee exports it to the drawer's worker), takes `block1` (`bag[n..2n]`) rather than `block0` (`bag[0..n]`),
-    /// both in draw order; `key`: the game's luck key (the same 32 bytes `game_luck` takes, so steering balances the
-    /// luck review will show). The settled draws' values are kept between calls for the same game. Throws unless the
-    /// move is legal, both blocks come out of the bag and the ruleset allows the choice.
-    pub fn steer(&mut self, transcript: &[u8], mv: &[u8], exchanged: &[u8], block0: &[u8], block1: &[u8], key: &[u8]) -> Result<bool, JsValue> {
-        let t = Transcript::decode(transcript).map_err(refusal)?;
-        let mv = Move::decode(mv).map_err(refusal)?;
-        let key: [u8; 32] = key.try_into().map_err(|_| JsError::new("key: 32 bytes"))?;
-        let seed = crate::luck_seed_of(&key);
-        // the settled values carry over while the game (key, openings, earlier turns) is the same
-        let at = self.steer_cache.iter().position(|(k, _, _)| *k == key);
-        let from = match at.map(|i| &self.steer_cache[i]) {
-            Some((_, prior, finals)) if prior.opening == t.opening && t.turns.starts_with(&prior.turns) => *finals,
-            _ => ([0, 0], 0),
-        };
-        let finals = self.engine.oracle().steering_finals(&t, crate::LUCK_SAMPLES, seed, from).map_err(js("steer"))?;
-        // kept before steering, so a call that can't steer (a warm-up) still settles the balance ahead
-        if let Some(i) = at {
-            self.steer_cache.remove(i);
-        }
-        self.steer_cache.insert(0, (key, t.clone(), finals));
-        self.steer_cache.truncate(STEER_GAMES);
-        Ok(self.engine.oracle().steer_next(&t, &mv, exchanged, [block0, block1], seed, Some(finals)).map_err(js("steer"))?)
-    }
-
-    /// For review's equity loss: a played move (as the referee encodes it; `exchanged`: an exchange's tiles) valued
-    /// as one of `rack`'s moves on `board` over the whole list, a down opening found as its transpose where wolges lists
-    /// only across ones; undefined if it isn't one.
+    /// For review's equity loss: a played move valued over the whole list (a down opening found as its transpose).
     pub fn equity_of(&mut self, board: &[u8], rack: &[u8], mv: &[u8], exchanged: &[u8]) -> Result<Option<Chosen>, JsError> {
         self.engine.rules().check_position(board, rack).map_err(js("position"))?;
         let mv = Move::decode(mv).map_err(js("move"))?;
         Ok(self.engine.oracle().equity_of(board, rack, &mv, exchanged).map(|v| Choice { expected: v.equity, chosen: v }.into()))
-    }
-
-    /// `bot`: "static", "softmaxTAU[/TOP]" or "limitedLEN/SKIP/LINES[g]" (a weak rung, `engine::Bot::Limited`); `board`:
-    /// row-major board codes; `rack`: rack codes.
-    pub fn choose(&mut self, bot: &str, board: &[u8], rack: &[u8], seed: u64) -> Result<Chosen, JsError> {
-        let bot = parse_bot(bot)?;
-        self.engine.rules().check_position(board, rack).map_err(js("position"))?;
-        Ok(self.engine.choose(board, rack, bot, &mut Rng(seed)).into())
-    }
-
-    /// Each draw's luck in a game's transcript (`rules::Transcript` encoding, as the referee exports it at the end),
-    /// sampled from a 32-byte key (`engine::luck_seed_of`).
-    pub fn game_luck(&mut self, transcript: &[u8], key: &[u8]) -> Result<Luck, JsValue> {
-        let t = Transcript::decode(transcript).map_err(refusal)?;
-        let key: &[u8; 32] = key.try_into().map_err(|_| JsError::new("key: 32 bytes"))?;
-        Ok(luck(&mut self.engine, &t, crate::luck_seed_of(key))?)
     }
 }
 
@@ -324,20 +256,11 @@ impl Local {
         self.game.game().final_turns()
     }
 
-    /// The seat to move plays `encoded` (a `rules::Move`; `exchanged` names an exchange's tiles), words checked; returns
-    /// its score, or throws the refusal's number. `choice`: even luck's bit for its draw, from the game's accounting
-    /// module (STEER on `steer_input`) — a bot's move too (`bot_move`). Without `choice` (until the app steers through
-    /// the module), only a human's move, steered here.
-    pub fn play(&mut self, encoded: &[u8], exchanged: &[u8], choice: Option<u8>) -> Result<u32, JsValue> {
+    /// The seat to move plays `encoded` (`exchanged`: an exchange's tiles; `choice`: even luck's bit from the pinned
+    /// accounting module's STEER, 0 under uniform draws), words checked; returns its score or throws the refusal's code.
+    pub fn play(&mut self, encoded: &[u8], exchanged: &[u8], choice: u8) -> Result<u32, JsValue> {
         let mv = Move::decode(encoded).map_err(refusal)?;
-        if let Some(c) = choice {
-            return Ok(self.game.play_choosing(&mv, exchanged, c == 1, Some(&self.lexicon)).map_err(refusal)?.score);
-        }
-        if self.bots[self.game.game().to_move() as usize].is_some() {
-            return Err(refusal(rules::Error::NotYourTurn));
-        }
-        // even luck: the page steers the human's draws too (DESIGN §6b)
-        Ok(self.game.play_even(&mut self.engine, &mv, exchanged, Some(&self.lexicon)).map_err(refusal)?.score)
+        Ok(self.game.play_choosing(&mv, exchanged, choice == 1, Some(&self.lexicon)).map_err(refusal)?.score)
     }
 
     /// The accounting module's STEER input for `encoded` (as `play` takes it) from the seat to move — lp(move) ‖
@@ -381,17 +304,6 @@ impl Local {
             w.u8(*bit as u8).bytes(other);
         }
         Ok(w.0)
-    }
-
-    /// The bot whose turn it is plays — or, after the scoreless run, claims the end when ahead (only the leader gains
-    /// by claiming, DESIGN §2): then it returns undefined. Its draw steered here (until the app steers through the
-    /// module: `bot_move`, then `play` with the choice).
-    pub fn bot(&mut self, seed: u64) -> Result<Option<Chosen>, JsValue> {
-        let Some(c) = self.bot_choice(seed)? else { return Ok(None) };
-        // checked against the game's lexicon as restore will check it: a bots' list that isn't a subset of the game's
-        // list fails here, not when the game is reopened
-        self.game.play_even(&mut self.engine, &c.chosen.mv, &c.chosen.exchanged, Some(&self.lexicon)).map_err(js("bot move refused"))?;
-        Ok(Some(c.into()))
     }
 
     /// The bot whose turn it is picks its move, for `play` with the module's choice — or, after the scoreless run,
@@ -469,17 +381,7 @@ impl Local {
     }
 
 
-    /// Once the bag is empty (DESIGN §6b: before that, live luck would tell how good the other rack is; after, tile
-    /// tracking tells it anyway, and the last moves need to know what decides the game; throws before): each draw's luck
-    /// (sampled from a seed derived from the game's), and each bot seat's sampling luck (`sampling`). (Draw luck goes to
-    /// the accounting module's LUCK once the app reads it there.)
-    pub fn luck(&mut self) -> Result<Luck, JsValue> {
-        let sampling = self.sampling()?;
-        let t = self.game.transcript().clone();
-        Ok(Luck { sampling, ..luck(&mut self.engine, &t, self.game.luck_seed())? })
-    }
-
-    /// Once the bag is empty (as `luck`), each seat's bot sampling luck (millipoints; 0 for a human seat), recomputed from
+    /// Once the bag is empty, each seat's bot sampling luck (millipoints; 0 for a human seat), recomputed from
     /// the transcript with the data loaded now: the bot's half of a bot game's luck the accounting module doesn't give. A
     /// bot turn those data no longer generate (the bots' words changed since) counts 0.
     pub fn sampling(&mut self) -> Result<Vec<f64>, JsValue> {
@@ -611,6 +513,3 @@ pub fn suggested_handicap(margins_halves: &[i32], handicaps_halves: &[i32], luck
         .collect();
     Ok(crate::oracle::suggested_handicap(&games, cap_halves as i64) as i32)
 }
-
-/// Friend games whose settled steering values `Bots` keeps.
-const STEER_GAMES: usize = 8;

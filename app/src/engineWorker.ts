@@ -6,7 +6,7 @@
 import init, { Local, Bots, Puzzle, build_kwg, graph_words, suggested_handicap, type Preview } from './wasm-pkg/engine.js';
 import wasmUrl from './wasm-pkg/engine_bg.wasm?url';
 import { STANDARD_TILES, shaOf, evenLuck } from './rules';
-import { pinned, pinnedPath, hex, unhex } from './util';
+import { fetchBytes, pinned, pinnedPath, hex, unhex } from './util';
 import { Accounting, AccountingError, ACCOUNTING, accountingPath, loadInput, type Check } from './accounting';
 
 export type Req =
@@ -27,6 +27,7 @@ export type Req =
   | { op: 'puzzle'; day: Day }
   | { op: 'puzzlePreview'; day: Day; turn: number; squares: number[] }
   | { op: 'puzzleScore'; day: Day; turn: number; encoded: Uint8Array }
+  | { op: 'accLoad'; acc: Acc }
   | { op: 'accSteer'; acc: Acc; input: Uint8Array }
   | { op: 'accLuck'; acc: Acc; input: Uint8Array }
   | { op: 'accCheck'; acc: Acc; input: Uint8Array };
@@ -54,7 +55,7 @@ export interface Lex { graph: string; bots: string; rung?: string; tiers?: strin
 interface Tables { graph: Uint8Array; kwg: Uint8Array; botKwg: Uint8Array; klv: Uint8Array }
 const tables = new Map<string, Promise<Tables>>();
 let inited: Promise<unknown> | null = null;
-const ready = () => (inited ??= init({ module_or_path: wasmUrl }).catch(e => { inited = null; throw e; }));
+const ready = () => (inited ??= init({ module_or_path: fetchBytes(wasmUrl) }).catch(e => { inited = null; throw e; }));
 
 interface Graph { graph: Uint8Array; words: () => Uint8Array }
 const graphs = new Map<string, Promise<Graph>>();
@@ -117,11 +118,12 @@ function kwgOf(hash: string, list: () => Promise<Uint8Array>): Promise<Uint8Arra
 async function cachedKwg(hash: string, list: () => Promise<Uint8Array>): Promise<Uint8Array> {
   // Keyed by the words and the movegen format the engine writes (not the engine build: graphs survive deploys).
   const key = `/kwg/${hash}?v=1`;
-  const cache = await caches.open('kwg');
-  const hit = await cache.match(key);
+  const cache = await caches.open('kwg').catch(() => null);
+  const hit = await cache?.match(key).catch(() => undefined);
   if (hit) return new Uint8Array(await hit.arrayBuffer());
   const g = build_kwg(STANDARD_TILES, await list());
-  await cache.put(key, new Response(g.slice()));
+  // (No room for it: played from memory, built again next time.)
+  await cache?.put(key, new Response(g.slice())).catch(() => {});
   return g;
 }
 
@@ -157,12 +159,11 @@ export interface Named { module: string; leaves: string }
 /** A game's accounting with what it LOADs: the game's ruleset and its word graph (a path, or a bare hash). */
 export interface Acc extends Named { graph: string; ruleset: Uint8Array }
 const accModules = new Map<string, Promise<WebAssembly.Module>>();
-/** The two most recent (module, tables) LOADed — each holds its own move generator. */
-const accs: { key: string; p: Promise<Accounting> }[] = [];
+/** The one (module, tables) LOADed (~75 MB). */
+let acc: { key: string; p: Promise<Accounting> } | null = null;
 function accOf(a: Acc): Promise<Accounting> {
   const key = [a.module, shaOf(a.leaves), shaOf(a.graph), a.ruleset.join()].join(' ');
-  const i = accs.findIndex(x => x.key === key);
-  if (i >= 0) { const [x] = accs.splice(i, 1); accs.unshift(x); return x.p; }
+  if (acc?.key === key) return acc.p;
   let m = accModules.get(a.module);
   if (!m) {
     m = pinned(accountingPath(a.module), 'e').then(b => WebAssembly.compile(b as Uint8Array<ArrayBuffer>));
@@ -172,15 +173,14 @@ function accOf(a: Acc): Promise<Accounting> {
   const mod = m;
   const p = (async () => {
     const [md, { graph }, leaves] = await Promise.all([mod, graphOf(a.graph), (async () => pinned(a.leaves.length > 64 ? a.leaves : await pinnedPath(a.leaves)))()]);
-    const acc = new Accounting(md, loadInput(a.ruleset, graph, leaves));
+    const x = new Accounting(md, loadInput(a.ruleset, graph, leaves));
     const t0 = performance.now();
-    acc.load();
+    x.load();
     self.postMessage({ log: `accounting ${a.module.slice(0, 8)} loaded in ${Math.round(performance.now() - t0)} ms` });
-    return acc;
+    return x;
   })();
-  p.catch(() => { const j = accs.findIndex(x => x.p === p); if (j >= 0) accs.splice(j, 1); });
-  accs.unshift({ key, p });
-  accs.splice(2);
+  p.catch(() => { if (acc?.p === p) acc = null; });
+  acc = { key, p };
   return p;
 }
 
@@ -236,8 +236,8 @@ const accFor = (o: { ruleset: Uint8Array; lex: Lex; acc?: Named }): Acc => ({ mo
 async function botChoice(id: string, g: Local, enc: Uint8Array, exch: Uint8Array): Promise<number> {
   const o = opened.get(id)!;
   if (!evenLuck(o.ruleset)) return 0;
-  const a = await accOf(accFor(o));
-  try { return a.steer(g.steer_input(enc, exch)); }
+  const input = g.steer_input(enc, exch);
+  try { return (await accOf(accFor(o))).steer(input); }
   catch (e) {
     if (!(e instanceof AccountingError && e.status === 2)) throw e;
     g.play(enc, exch, 0);
@@ -269,6 +269,7 @@ async function handle(m: Req): Promise<unknown> {
     opened.set(m.id, { ruleset, lex: m.lex, acc: m.acc });
     return state(g);
   }
+  if (m.op === 'accLoad') { await accOf(m.acc); return null; }
   if (m.op === 'accSteer') return (await accOf(m.acc)).steer(m.input);
   if (m.op === 'accLuck') return seatSums((await accOf(m.acc)).luck(m.input));
   if (m.op === 'accCheck') return (await accOf(m.acc)).check(m.input);

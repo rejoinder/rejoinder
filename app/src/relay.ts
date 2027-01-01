@@ -26,6 +26,7 @@ export class Relay {
   lastError = '';
   notice = '';
   onDrop: (() => void) | null = null;
+  onOpen: (() => void) | null = null;
   private nextSend = 0;
   /** Fails the socket being opened (a drop while it connects ends its connect() at once, not at the open timeout). */
   private failOpen: ((e: Error) => void) | null = null;
@@ -48,6 +49,7 @@ export class Relay {
         this.state = 'open'; this.opening = null; this.lastMsg = Date.now();
         for (const [id, s] of this.subs) { s.eosed = false; this.sendRaw(['REQ', id, ...s.filters]); }
         res();
+        this.onOpen?.();
       };
       ws.onerror = () => fail(new Error('socket error'));
       ws.onclose = () => fail(new Error('closed'));
@@ -68,7 +70,7 @@ export class Relay {
     this.onDrop?.();
   }
 
-  close() { this.onDrop = null; this.subs.clear(); this.drop(CLOSED); }
+  close() { this.onDrop = this.onOpen = null; this.subs.clear(); this.drop(CLOSED); }
 
   private sendRaw(msg: unknown[]) { if (this.ws?.readyState === 1) this.ws.send(JSON.stringify(msg)); }
 
@@ -125,7 +127,7 @@ export class Relay {
       let id = '';
       const fin = (complete: boolean) => { clearTimeout(t); this.unsubscribe(id); res({ events, complete }); };
       const t = setTimeout(() => fin(false), timeout);
-      id = this.subscribe(filters, { onEvent: e => events.push(e), onEose: () => fin(true), onClosed: () => fin(false) });
+      id = this.subscribe(filters, { onEvent: e => { if (e && typeof (e as { id?: unknown }).id === 'string' && Number.isSafeInteger((e as { created_at?: unknown }).created_at)) events.push(e); }, onEose: () => fin(true), onClosed: () => fin(false) });
     });
   }
 

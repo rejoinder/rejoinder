@@ -5,11 +5,11 @@ import * as db from './db';
 import { loadClock, now } from './clock';
 import { NETWORK, QUIET_HOURS, PUSH } from './config';
 import { LEXICON } from './rules';
-import { send } from './bus';
+import { send, retire } from './bus';
 import { route, applyRouted, settleClaims, viewOf, nextGame } from './apply';
 import type { NostrEvent } from './referee';
 import { catchUp, pollNtfyCache, readMailbox, sources } from './sync';
-import { flush, targets, type Transport } from './outbox';
+import { flush, targets, pushOwed, type Transport, type OutEntry } from './outbox';
 import { pushAll } from './push';
 import { register, registerMailbox, type RegState } from './register';
 import { parkAll, slot, oppDeadline, reminder, timeControl, quietHours, inQuiet } from './timers';
@@ -22,13 +22,17 @@ import { allow, spent } from './caps';
 import { withTimeout, randomHex, sleep, pinned, PINNED } from './util';
 import { myTopic, resetIdentity, identity } from './keys';
 import { refFor as refereeOf } from './apply';
-import { writePass } from './selfindex';
-import { awaitIntent } from './intent';
+import { indexSync, writePass } from './selfindex';
+import { awaitIntent, closeStale } from './intent';
+// (In the worker itself: Chrome shows a notification only once its images have loaded, and asked the site for them every
+// time — a site that didn't answer held it, its receipt and the next push for up to 90 s: PROBES.md 2026-12-29.)
+import ICON from '../public/icon-192.png?inline';
+import BADGE from '../public/badge.png?inline';
 
 declare const self: ServiceWorkerGlobalScope;
 declare const __PRECACHE__: string[];
-/** Network builds: the engine and its lists, cached once a page asks (not at install: it would compete with an
- *  invitee's tap-to-rack), and again after a deploy replaces the shell cache — so bot games keep playing offline. */
+/** Network builds: the lazy views, engine and tables, deferred past first install so they don't compete with an
+ *  invitee's tap-to-rack (updates precache `assets/*` in install; tables come once a page asks). */
 declare const __PRECACHE_LATER__: string[];
 
 const CACHE = 'shell-' + (__PRECACHE__.length ? hashStr(__PRECACHE__.join() + __PRECACHE_LATER__.join()) : 'dev');
@@ -38,43 +42,71 @@ function hashStr(s: string) { let h = 0; for (let i = 0; i < s.length; i++) h = 
 
 /** `reload`: from the network, never from a possibly stale HTTP cache — except content-hashed files. Content-addressed
  *  files (/e/ referee builds, /d/ word lists and tables) go to a cache no build deletes: games pinned to a protocol
- *  version need its referee forever (DESIGN §4), and a list once fetched never changes. */
-async function precache(urls: string[]) {
-  const pinned = urls.filter(u => /^\/?(e|d)\//.test(u.replace(/^\.\//, '')));
-  const shell = urls.filter(u => !pinned.includes(u));
-  const p = await caches.open(PINNED);
+ *  version need its referee forever (DESIGN §4), and a list once fetched never changes. `settle`: one after another, so the
+ *  first (the word list a new game waits for) has a slow line almost to itself; one that fails is left to the next ask, a
+ *  stuck one not waited for. (Files under way aren't shared between asks: a stalled one would then never be asked for again
+ *  while this worker lives, and the browser's own cache merges the rest.) */
+async function precache(urls: string[], settle = false, signal?: AbortSignal) {
+  // (Not into a cache that fails — WebKit 337323: from then on in every call, for good: the network serves.)
+  const [p, c] = await Promise.all([caches.open(PINNED), caches.open(CACHE)]).catch(() => [null, null] as const);
+  if (!p || !c) return;
   // Content-addressed files can't be stale: the HTTP cache may answer (the page's engine fetches them at the same time
-  // on a first visit).
-  // (Never an HTML page under /e/ or /d/: a host's single-page fallback answering a missing file would be pinned forever.)
-  await Promise.all(pinned.map(async u => {
-    if (await p.match(u)) return;
-    const r = await fetch(u);
-    if (!r.ok || (r.headers.get('Content-Type') ?? '').startsWith('text/html')) throw new Error(`${u}: not served`);
-    await p.put(u, r);
-  }));
-  const c = await caches.open(CACHE);
-  await Promise.all(shell.map(async u => { if (!(await c.match(u, { ignoreVary: true }))) await c.add(/\/assets\//.test(u) ? u : new Request(u, { cache: 'reload' })); }));
+  // on a first visit). Never an HTML page under /assets/, /e/ or /d/: a host's single-page fallback answering a missing
+  // file would stay broken across deploys.
+  const one = async (u: string) => {
+    const pin = /^\/?(e|d)\//.test(u.replace(/^\.\//, ''));
+    const isAsset = !pin && /^\/?assets\//.test(u.replace(/^\.\//, ''));
+    const box = pin ? p : c;
+    if (await box.match(u, { ignoreVary: true })) return;
+    const get = () => fetch(pin || isAsset ? u : new Request(u, { cache: 'reload' }), { signal });
+    let r = await get();
+    // (This build's page only: while a deploy rolls out, a host may answer with the other build's, whose files aren't in
+    // here — asked again a moment later.)
+    if (u === './') {
+      const own = [...__PRECACHE__, ...__PRECACHE_LATER__];
+      for (let i = 0; ; i++) {
+        if (!r.ok && r.status < 500) break;
+        const refs = r.ok ? [...(await r.clone().text()).matchAll(/assets\/[\w.-]+/g)].map(m => m[0]) : [];
+        if (r.ok && refs.length > 0 && refs.every(a => own.includes(a))) break;
+        if (i === 10) throw new Error('another build’s page');
+        await sleep(1500);
+        r = await get();
+      }
+    }
+    if (!r.ok || ((pin || isAsset) && (r.headers.get('Content-Type') ?? '').startsWith('text/html'))) throw new Error(`${u}: not served`);
+    await box.put(u, r);
+  };
+  if (settle) for (const u of urls) await withTimeout(one(u), 30_000).catch(() => {});
+  else await Promise.all(urls.map(one));
 }
 
 self.addEventListener('install', e => {
   e.waitUntil((async () => {
+    // Updating an existing install caches the lazy view chunks best-effort in install (first visits stay lean for invitees):
+    // keeps offline views working after a quick visit or push-triggered update without letting a lazy fetch block a critical SW fix.
+    const update = (await caches.keys().catch(() => [])).some(k => k.startsWith('shell-') && k !== CACHE);
     if (__PRECACHE__.length) await precache(__PRECACHE__);
+    if (update) await precache(__PRECACHE_LATER__.filter(u => u.startsWith('assets/')), false, AbortSignal.timeout(30_000)).catch(() => {});
     await self.skipWaiting();
   })());
 });
 
 self.addEventListener('activate', e => {
   e.waitUntil((async () => {
-    // Keep the previous shell one generation: an open page of the old build may still lazy-load its chunks.
-    const prev = await db.kv.get<string>('curCache');
-    const keep = new Set([CACHE, prev ?? '']);
-    await db.kv.set('curCache', CACHE);
-    for (const k of await caches.keys()) if (k.startsWith('shell-') && !keep.has(k)) await caches.delete(k);
+    // Keep the newest other shell cache one generation (caches.keys() is in creation order; never touch IDB here, so a
+    // frozen older page can't block activation).
+    const shells = (await caches.keys().catch(() => [])).filter(k => k.startsWith('shell-') && k !== CACHE);
+    for (const k of shells.slice(0, -1)) await caches.delete(k).catch(() => false);
     await self.clients.claim();
+    retire();
     // (No push registration here: navigations wait for activation, and a subscription can take ~25 s — a page asks for
     // one on every open, app.ts granted.)
   })());
 });
+
+/** A file the caches hold; none too when the cache itself fails (WebKit 337323): the network has it. (ignoreVary:
+ *  static hosts send `Vary: Origin`, and module scripts carry an Origin header the precache didn't.) */
+const kept = (r: RequestInfo, o?: MultiCacheQueryOptions) => caches.match(r, { ignoreVary: true, ...o }).catch(() => undefined);
 
 self.addEventListener('fetch', e => {
   const r = e.request;
@@ -85,18 +117,22 @@ self.addEventListener('fetch', e => {
     e.respondWith((async () => {
       // A 5xx/404/451 from the host is a failure too: the cached shell, never an error page (DESIGN §4).
       const net = fetch(r).then(res => { if (!res.ok) throw new Error(String(res.status)); return res; });
-      const cached = async () => (await caches.match('./', { ignoreVary: true })) ?? net;
+      // (This build's own shell first: caches.match alone finds the previous build's, kept for its open pages.)
+      const cached = async () => (await kept('./', { cacheName: CACHE })) ?? (await kept('./')) ?? net;
       return Promise.race([net.catch(cached), new Promise<Response>(res => setTimeout(() => res(cached()), 3000))]);
     })());
   } else if (/^\/(assets|e|d)\//.test(u.pathname)) {
     // Content-addressed: cache-first forever (/e/, /d/ in the pinned cache, shell assets in this build's).
     e.respondWith((async () => {
-      // ignoreVary: static hosts send `Vary: Origin`, and module scripts carry an Origin header the precache didn't.
-      const hit = await caches.match(r, { ignoreVary: true });
+      const hit = await kept(r);
       if (hit) return hit;
       const res = await fetch(r);
       const pin = /^\/(e|d)\//.test(u.pathname);
-      if (res.ok && !(pin && (res.headers.get('Content-Type') ?? '').startsWith('text/html'))) (await caches.open(pin ? PINNED : CACHE)).put(r, res.clone());
+      // Never cache an HTML fallback under /assets/, /e/ or /d/ (a missing chunk would stay broken across rollbacks).
+      if (res.ok && !(res.headers.get('Content-Type') ?? '').startsWith('text/html')) {
+        const copy = res.clone();
+        caches.open(pin ? PINNED : CACHE).then(c => c.put(r, copy)).catch(() => {});
+      }
       return res;
     })());
   }
@@ -128,7 +164,7 @@ async function focusedOn(game: string): Promise<WindowClient | undefined> {
   }
 }
 
-// ---- notifications (always game-like text: Chrome's spam model revokes sites over debug-looking bodies) ----
+// ---- notifications (worded to stay below Chrome's on-device spam model — PROBES.md 2026-12-28) ----
 
 /** What a notification needs of a game (a join's game doesn't exist until it is applied). */
 type Note = Pick<Game, 'id' | 'kind' | 'nick'>;
@@ -159,14 +195,15 @@ let quietCache: [number, number] | null | undefined;
 async function notify(g: Note | undefined, body: string, renotify: boolean, silent = !g || g.kind === 'soak', kind: 'turn' | 'other' = 'turn', pc?: Shown) {
   const declarative = !!pc?.declarative;
   // The player's quiet hours (their night by default): notifications still come, silently (DESIGN §5).
-  quietCache = await quietHours();
+  // (Never held or lost by a storage that hangs or fails: then as last read, else the default night.)
+  quietCache = await withTimeout(quietHours(), 1000).catch(() => quietCache === undefined ? QUIET_HOURS : quietCache);
   silent ||= inQuiet(Date.now(), quietCache);
   const tag = !g ? 'g:status' : 'g:' + (g.kind === 'soak' ? 'soak' : g.id);
   // Replacing the fallback's generic notification: no second alert for the same push. (None in a declarative push.)
-  if (!declarative && (await self.registration.getNotifications({ tag: PENDING })).length) silent = true;
+  if (!declarative && (await self.registration.getNotifications({ tag: PENDING }).catch(() => [])).length) silent = true;
   if (pc?.closed) return;
   const show = (again: boolean) => self.registration.showNotification('Rejoinder', {
-    body, tag, renotify: renotify && !silent && !again, silent, data: { game: g?.id, kind, at: Date.now() }, icon: '/icon-192.png', badge: '/badge.png',
+    body, tag, renotify: renotify && !silent && !again, silent, data: { game: g?.id, kind, at: Date.now() }, icon: ICON, badge: BADGE,
     ...(declarative ? { navigate: new URL(g?.id ? '/#/g/' + g.id : '/', self.location.origin).href } : {}),
   } as NotificationOptions);
   try {
@@ -186,8 +223,19 @@ async function notify(g: Note | undefined, body: string, renotify: boolean, sile
     return;
   }
   // The fallback's generic notification, if it went up meanwhile, is replaced by this one.
-  if (!declarative) for (const n of await self.registration.getNotifications({ tag: PENDING })) n.close();
+  if (!declarative) for (const n of await self.registration.getNotifications({ tag: PENDING }).catch(() => [])) n.close();
   await db.log({ game: g?.id, ev: 'notify', msg: body, why: silent ? 'silent' : renotify ? 'alert' : 'quiet' });
+}
+
+/** Settings' test notification (App.tsx sendTest), shown from here as a move's is: this worker holds the images. (Game-like
+ *  words score low on Chrome's notification spam model: 8, generic ones 97 — PROBES.md 2026-12-28.) */
+async function test() {
+  const show = () => self.registration.showNotification('Rejoinder', { body: 'A practice move arrived.', tag: 'g:test', renotify: true, silent: false, icon: ICON, badge: BADGE } as NotificationOptions);
+  const first = show();
+  // (Firefox for Android mostly leaves one asked for right after the permission was given pending, with nothing shown: asked
+  // again, as in `notify` — PROBES.md 2026-12-30.)
+  if (/Firefox\//.test(UA) && await Promise.race([first.then(() => false), sleep(1500).then(() => true)])) await Promise.race([first, show()]);
+  else await first;
 }
 
 const PENDING = 'g:pending';
@@ -195,26 +243,26 @@ const PENDING = 'g:pending';
 async function generic(): Promise<void> {
   // (Not yet read in this worker: the default night.)
   const silent = inQuiet(Date.now(), quietCache === undefined ? QUIET_HOURS : quietCache);
-  await self.registration.showNotification('Rejoinder', { body: 'Something new in your games.', tag: PENDING, silent, data: { kind: 'other', at: Date.now() }, icon: '/icon-192.png', badge: '/badge.png' } as NotificationOptions).catch(() => {});
+  await self.registration.showNotification('Rejoinder', { body: 'A move in one of your games.', tag: PENDING, silent, data: { kind: 'other', at: Date.now() }, icon: ICON, badge: BADGE } as NotificationOptions).catch(() => {});
 }
 
 const status = (g: Game) => g.kind === 'soak' ? 'A practice move arrived.'
-  : g.declined ? (g.host ? 'An extra accept was declined.' : g.terminal?.end === 5 ? `${who(g)} kept your game from another browser or device.` : `${who(g)}’s invite was already taken.`)
-  : g.terminal?.provisional ? (g.turn === 'me' ? `${who(g)} claims the game on time.` : `Your claim against ${whoIn(g)} waits for their app.`)
+  : g.declined ? (g.host ? 'An extra accept was declined.' : g.terminal?.end === 5 ? `${who(g)} plays you in your other browser or device.` : `Someone else joined ${whoIn(g)}’s game first.`)
+  : g.terminal?.provisional ? (g.turn === 'me' ? `You ran past the time limit, and ${whoIn(g)} claimed the win.` : `${who(g)} ran past the time limit, and you claimed the win.`)
   // (The end itself: a later silent status replacing its alert under the game's tag keeps what happened.)
   : g.terminal ? sayEnd(g)
-  : g.turn === 'me' ? `Your turn against ${whoIn(g)}.` : `Waiting for ${whoIn(g)}’s move.`;
+  : g.turn === 'me' ? (g.seq > 2 ? `${who(g)} played, and it’s your turn.` : g.host ? `${who(g)} joined your game, and you are to play first.` : `You joined ${whoIn(g)}’s game, and you are to play first.`) : `Waiting for ${whoIn(g)} to play.`;
 
 /** The played word goes into a notification only if it is 2–15 letters, upper-cased first (blanks are lower case), and
  *  off the shipped slur/vulgar blocklist (DESIGN §5: shown before any check, so a modified client could send any
  *  string; no word-list search in the worker). The blocklist by hash, from the pinned cache first (offline or in Doze the
- *  network may not answer); not loadable: not shown. */
+ *  network may not answer); not loadable, or not within 2 s: not shown. */
 let blocked: Promise<Set<string>> | null = null;
 async function showable(word: string): Promise<string | null> {
   const w = word.toUpperCase();
   if (!/^[A-Z]{2,15}$/.test(w) || !LEXICON.blocklist) return null;
   blocked ??= pinned(LEXICON.blocklist).then(b => new Set(new TextDecoder().decode(b).split('\n')));
-  try { return (await blocked).has(w) ? null : w; } catch { blocked = null; return null; }
+  try { return (await withTimeout(blocked, 2000)).has(w) ? null : w; } catch { blocked = null; return null; }
 }
 
 /** What a push's event did, for its notification (DESIGN §5): her play with the referee's word (if showable) and score;
@@ -232,7 +280,7 @@ async function say(g: Game, a: NonNullable<Awaited<ReturnType<typeof applyRouted
       // A pass or an exchange: the view's last move says which.
       const v = await RF.view(await refereeOf(g), await identity(), Math.round(now()), g.state).moves.at(-1);
       const pm = v && RF.decodeMove(v.move);
-      return pm && 'exchanged' in pm ? `${who(g)} exchanged tiles. Your turn.` : `${who(g)} passed. Your turn.`;
+      return pm && 'exchanged' in pm ? `${who(g)} played no tiles and exchanged some. Your turn.` : `${who(g)} played no tiles. Your turn.`;
     }
     const word = await showable(a.word);
     return word ? `${who(g)} played ${word} for ${a.score}. Your turn.` : `${who(g)} played for ${a.score}. Your turn.`;
@@ -241,11 +289,13 @@ async function say(g: Game, a: NonNullable<Awaited<ReturnType<typeof applyRouted
 }
 
 
+const rematchText = (g: Note) => `${who(g)} proposes playing another game.`;
+
 /** Her note: a rematch invite (when it's the one to take: apply.ts nextGame — not crossed by a winning one of mine, no
  *  later game with her), time she gave. */
 async function sayNote(g: Game, app: Uint8Array): Promise<string> {
   const n = readNote(app);
-  if (n?.rm) return (await nextGame({ ...g, rematch: g.rematch ?? n.rm }, await db.all<Offer>('offers'), await db.all<Game>('games')))?.hers ? `${who(g)} invites you to a new game.` : '';
+  if (n?.rm) return (await nextGame({ ...g, rematch: g.rematch ?? n.rm }, await db.all<Offer>('offers'), await db.all<Game>('games')))?.hers ? rematchText(g) : '';
   if (n?.give) return giveText(g, n.give);
   return '';
 }
@@ -271,7 +321,7 @@ async function herEnd(g: Game): Promise<boolean> {
 }
 
 /** Time she gave me (DESIGN §7), as a notification says it. */
-const giveText = (g: Note, until: number) => `${who(g)} gave you more time: no claim before ${new Date(until).toLocaleString(undefined, { weekday: 'long', hour: 'numeric', minute: '2-digit' })}.`;
+const giveText = (g: Note, until: number) => `${who(g)} moved your time limit to ${new Date(until).toLocaleString('en', { weekday: 'long', hour: 'numeric', minute: '2-digit' })}.`;
 
 /** Her proposal to end now, scores standing, as a notification says it. */
 const proposeText = (g: Note) => `${who(g)} proposes ending the game now, scores standing.`;
@@ -281,17 +331,19 @@ function sayEnd(g: Game): string {
   const t = g.terminal;
   if (!t) return '';
   // (A claim's seat is the one who ran out: mine, hers against me; hers, mine waiting for her app.)
-  if (t.provisional) return t.seat === (g.host ? 0 : 1) ? `${who(g)} claims the game on time.` : `Your claim against ${whoIn(g)} waits for their app.`;
+  if (t.provisional) return t.seat === (g.host ? 0 : 1) ? `You ran past the time limit, and ${whoIn(g)} claimed the win.` : `${who(g)} ran past the time limit, and you claimed the win.`;
   const won = t.winner === (g.host ? 0 : 1);
   // An abort: both agreed (seat 2), else one side declined (the taker) or withdrew (the inviter) — that side's loss
   // (DESIGN §6); a status can say my own (a silent push after it).
-  if (t.end === 3) return t.seat === 2 ? `You and ${whoIn(g)} called the game off.` : t.seat === (g.host ? 0 : 1) ? `You ${g.host ? 'withdrew' : 'declined'} the game.` : `${who(g)} ${g.host ? 'declined' : 'withdrew'} the game: you win.`;
-  if (t.end === 1) return won ? `${who(g)} resigned: you won.` : 'You resigned.';
-  if (t.end === 2) return won ? `${who(g)}’s app confirmed: you won on time.` : `Your time ran out: ${whoIn(g)} won.`;
+  if (t.end === 3) return t.seat === 2 ? `The game with ${whoIn(g)} was called off.` : t.seat === (g.host ? 0 : 1) ? `You ${g.host ? 'withdrew' : 'declined'} the game.` : g.host ? `${who(g)} declined your game, and you won.` : `${who(g)} withdrew from the game, and you won.`;
+  if (t.end === 1) return won ? `${who(g)} resigned the game, and you won.` : 'You resigned.';
+  if (t.end === 2) return won ? `${who(g)} ran past the time limit, and you won.` : `You ran past the time limit, and ${whoIn(g)} won.`;
   // (By the margin, which counts the second player's start and any head start; raw scores could read as the loser's.)
   const by = Math.abs(t.margin) / 2;
   const after = t.end === 6 ? ' after the scoreless turns' : t.end === 7 ? ', ended by agreement' : t.end === 8 ? ' at the turn limit' : '';
-  return t.winner === 2 ? `A tie with ${whoIn(g)}${after}.` : won ? `You won against ${whoIn(g)} by ${by}${after}.` : `${who(g)} won by ${by}${after}.`;
+  return t.winner === 2 ? `${who(g)} and you finished the game level${after}.`
+    : won ? (t.end === 6 ? `The game with ${whoIn(g)} ended after five scoreless turns, and you won by ${by}.` : `You won the game against ${whoIn(g)} by ${by}${after}.`)
+    : `${who(g)} won by ${by}${after}.`;
 }
 
 /** An Accept's alert — none for one beyond what the invite allows (about to be turned away): the earliest-signed take
@@ -302,7 +354,7 @@ async function acceptText(g: Game): Promise<string> {
   const order = (await db.all<Game>('games')).filter(x => x.offer === g.offer && x.host && !x.declined)
     .sort((a, b) => key(a)[0] - key(b)[0] || (key(a)[1] < key(b)[1] ? -1 : 1));
   if (o?.max && order.findIndex(x => x.id === g.id) >= o.max) return '';
-  return g.turn === 'me' ? `${who(g)} accepted your invite. Your move.` : `${who(g)} accepted your invite and moves first.`;
+  return g.turn === 'me' ? `${who(g)} joined your game, and you are to play first.` : `${who(g)} joined your game and is playing first.`;
 }
 
 /** Her move at the game's head, from the view (a hidden page applied it: the push is a duplicate). */
@@ -311,7 +363,7 @@ async function sayHead(g: Game): Promise<string> {
   // Her Accept at the head (no moves yet): as say() puts it, quiet for one about to be turned away.
   if (!m) return g.host ? acceptText(g) : '';
   if (hex(m.id) !== g.head || g.turn !== 'me') return '';
-  if (!m.word) { const pm = RF.decodeMove(m.move); return pm && 'exchanged' in pm ? `${who(g)} exchanged tiles. Your turn.` : `${who(g)} passed. Your turn.`; }
+  if (!m.word) { const pm = RF.decodeMove(m.move); return pm && 'exchanged' in pm ? `${who(g)} played no tiles and exchanged some. Your turn.` : `${who(g)} played no tiles. Your turn.`; }
   const word = await showable(m.word);
   return word ? `${who(g)} played ${word} for ${m.score}. Your turn.` : `${who(g)} played for ${m.score}. Your turn.`;
 }
@@ -329,7 +381,7 @@ async function quiet(g: Game | Note | undefined, pc?: Shown) {
   // one once the turn has moved on.)
   const prev = g ? (await self.registration.getNotifications({ tag: 'g:' + (g.kind === 'soak' ? 'soak' : g.id) }))[0] : undefined;
   const showing = (prev?.data as { kind?: string } | null)?.kind === 'turn' && full && full.turn !== 'me' ? undefined : prev?.body;
-  await notify(g, showing || (full ? status(full) : 'Your games are up to date.'), false, true, full?.turn === 'me' && full.kind === 'friend' ? 'turn' : 'other', pc);
+  await notify(g, showing || (full ? status(full) : 'No new moves in your games.'), false, true, full?.turn === 'me' && full.kind === 'friend' ? 'turn' : 'other', pc);
 }
 
 const left = (ms: number) => { const m = Math.max(1, Math.round(ms / 60e3)); return ms >= 2 * 864e5 ? `${Math.round(ms / 864e5)} days` : ms >= 2 * 3600e3 ? `${Math.round(ms / 3600e3)} hours` : m === 1 ? '1 minute' : `${m} minutes`; };
@@ -357,7 +409,7 @@ function transient() {
 /** `then`: once the catch-up's news is notified (before the run's slower rest), told whether the catch-up was whole —
  *  complete answers from relays of 2 operators, and the mailbox or ntfy's cache read, in time. `inflight`: the push's
  *  own publishes still going (a dead relay holds one for its open timeout): not sent again meanwhile. */
-async function run(t: ReturnType<typeof transient>, pc?: Shown, force = false, mail = false, then?: (whole: boolean) => Promise<void>, inflight?: Set<string>) {
+async function run(t: ReturnType<typeof transient>, pc?: Shown, force = false, mail = false, then?: (whole: boolean) => Promise<void>, inflight?: Set<string>, reconnected = false) {
   // (By head, not by whose turn: a device that missed my other device's move still thinks it's my turn.)
   const before = await db.all<Game>('games');
   const heads = new Map(before.map(g => [g.id, g.head]));
@@ -374,7 +426,7 @@ async function run(t: ReturnType<typeof transient>, pc?: Shown, force = false, m
   const news = async (g: Game): Promise<News[]> => {
     const out: News[] = [], was = notesBefore.get(g.id);
     if (g.rematch && g.rematch !== was?.rematch && (await nextGame(g, await db.all<Offer>('offers'), await db.all<Game>('games')))?.hers)
-      out.push({ key: noteKey(g.id, { rm: g.rematch }), text: `${who(g)} invites you to a new game.`, kind: 'other' });
+      out.push({ key: noteKey(g.id, { rm: g.rematch }), text: rematchText(g), kind: 'other' });
     if (!g.declined && g.terminal && ended.get(g.id) !== endKey(g) && await herEnd(g)) out.push({ key: endKey(g), text: sayEnd(g), kind: 'other' });
     if (g.given && g.given !== was?.given && g.given > now()) out.push({ key: noteKey(g.id, { give: g.given }), text: giveText(g, g.given), kind: 'other' });
     if (!g.terminal && g.flags & RF.Flag.endTheirs && !was?.proposed) out.push({ key: proposeKey(g), text: proposeText(g), kind: 'other' });
@@ -458,22 +510,18 @@ async function run(t: ReturnType<typeof transient>, pc?: Shown, force = false, m
   await settleClaims().catch(() => {});
   // Acks of what arrived, and own events not yet on enough relays — under way beside the rest: a dead relay holds a
   // publish for its open timeout, and a worker may be stopped soon after its push's event ended.
-  const flushed = withTimeout(flush(t.tr, randomHex(8), false, true, inflight), 10_000).catch(() => {});
-  await withTimeout(pushAll(), 15_000).catch(() => {});
-  // A "your turn" notification is stale once the turn moved on (another of my devices played; a late copy of an old
-  // move) — never any other kind ("ran out of time", a status).
-  const games = await db.all<Game>('games');
-  for (const n of await self.registration.getNotifications()) {
-    const d = n.data as { game?: string; kind?: string } | null;
-    const g = games.find(x => x.id === d?.game);
-    if (d?.kind === 'turn' && g?.kind === 'friend' && g.turn !== 'me') n.close();
-  }
+  const flushed = withTimeout(flush(t.tr, randomHex(8), reconnected, true, inflight), 10_000).catch(() => {});
+  await withTimeout(pushAll(reconnected), 15_000).catch(() => {});
+  await closeStale().catch(() => {});
   await parkAll({ ifAvailable: true }).catch(() => {});
   // The fallback's generic notification has served once the run is done and something else shows (its game was
   // notified, or a status) — never when it is the push's only one.
   if ((pc?.n ?? 1) > 0) for (const n of await self.registration.getNotifications({ tag: PENDING })) n.close();
-  // (Not waiting for a subscription being made: a push came by one, and a new one is registered when it comes.)
-  await register(self.registration, { wait: 0 }).catch(() => {});
+  // (Not waiting for a subscription being made: a push came by one, and a new one is registered when it comes. Only with
+  // permission granted: a Background Sync wakes this run without it, and a refused subscribe would block it later.)
+  if (await self.registration.pushManager?.permissionState({ userVisibleOnly: true }).catch(() => 'denied') === 'granted')
+    await register(self.registration, { wait: 0 }).catch(() => {});
+  else await registerMailbox().catch(() => {});
   await badge();
   send({ t: 'changed' });
   await flushed;
@@ -567,22 +615,22 @@ async function onPush(outer: NtfyPush, pc: Shown) {
     else if (g && g.turn === 'me' && p?.end && p.target <= now() + 10 * 60e3 && p.end > now()) {
       // The reminder this message was parked for, however late it arrives (deep Doze); the next one is parked by
       // this run.
-      await note(g, `Your turn against ${whoIn(g)} — ${left(p.end - now())} left${p.bank ? ' in your time bank' : ''}.`, true);
+      await note(g, p.bank ? `${left(p.end - now())} of time bank left for you to play in the game with ${whoIn(g)}.` : `${left(p.end - now())} left for you to play in the game with ${whoIn(g)}.`, true);
       await db.update<Game>('games', g.id, c => c && { ...c, reminded: p.end });
     } else if (g && g.turn === 'me' && p?.end && p.end <= now() && !g.terminal) {
       // The reminder came after its deadline (deep Doze): the time is up only past the whole deadline (the referee's,
       // bank included); between the limit and it, the bank's time left.
-      await note(g, g.deadline && g.deadline <= now() ? `Your time against ${whoIn(g)} is up.` : `Your turn against ${whoIn(g)} — ${left(g.deadline - now())} left in your time bank.`, true, false, 'other');
+      await note(g, g.deadline && g.deadline <= now() ? `You ran past the time limit with ${whoIn(g)}, and can still play.` : `${left(g.deadline - now())} of time bank left for you to play in the game with ${whoIn(g)}.`, true, false, 'other');
     } else if (g && out && Math.floor(now() / 1000) * 1000 > out && now() > (g.snoozed ?? 0) && !g.terminal) {
       // DESIGN §7: her time is up as this device counts it (the referee's deadline): the game offers the claim —
       // never "she ran out of time"; not while time I gave her runs (the game offers none then). Only once the game
       // offers it (App.tsx GameView: from the deadline's next second): one that comes early is parked again for then.
-      await note(g, `${who(g)}’s time is up: you can claim the game.`, true, false, 'other');
+      await note(g, `${who(g)} ran past the time limit: you can claim the win.`, true, false, 'other');
     } else await settle(g);
   } else {
     // 1. Verify, route and apply with the game's referee (bounded): what the notification says comes from what the
     //    event did — the referee's word and score, the game's end — so nothing is said of a move it refuses.
-    let timedOut = false;
+    let timedOut = false, localFail = false;
     let res: Awaited<ReturnType<typeof applyRouted>> | null = null;
     let before: Game | undefined;
     const stub = bare;
@@ -590,7 +638,7 @@ async function onPush(outer: NtfyPush, pc: Shown) {
       // Garbage is a payload that isn't a correctly signed event; a valid event for a game this device doesn't hold
       // (another device of mine, a restored identity) is not (DESIGN §5). A local failure (the referee not loading,
       // IndexedDB) says nothing about the sender.
-      let localFail = false, bad = false;
+      let bad = false;
       try {
         routed = await withTimeout((async () => {
           let ev: unknown;
@@ -608,7 +656,7 @@ async function onPush(outer: NtfyPush, pc: Shown) {
       if (routed) {
         before = routed.game;
         try { res = await withTimeout(applyRouted(routed, 'push', undefined), 4000); }
-        catch (e) { if ((e as Error)?.message === 'timeout') timedOut = true; else console.warn('apply', e); }
+        catch (e) { timedOut = true; if ((e as Error)?.message !== 'timeout') console.warn('apply', e); }
       }
     }
     // 2. Notify. Only the first handler to claim an event alerts (a backstop brings the same event again; the per-game
@@ -653,11 +701,11 @@ async function onPush(outer: NtfyPush, pc: Shown) {
       }
       // (A pushed event that waits for one it builds on: the catch-up fetches the gap, whatever the burst window.)
       if (res.r === 'gap' || a?.held) gap = true;
-    } else if (routed && timedOut) {
+    } else if (routed && timedOut && !routed.mine) {
       const g = routed.game;
-      await note(g, g ? `${who(g)} moved.` : 'Your invite was answered.', true, false);
-    } else if (timedOut) await note(byTopic, byTopic ? `${who(byTopic)} moved.` : 'Your opponent moved.', true, false);
-    else if (elsewhere) await note(undefined, 'There’s news in a game from your other device: open Rejoinder to bring it here.', true, false);
+      await note(g, g ? `${who(g)} played in your game.` : 'Someone joined a game you started.', true, false);
+    } else if ((timedOut || localFail) && !routed?.mine) await note(byTopic, byTopic ? `${who(byTopic)} played in your game.` : 'Your opponent played in your game.', true, false);
+    else if (elsewhere) await note(undefined, 'Someone played in a game from your other device.', true, false);
     else if (!stub) await settle(byTopic);
   }
   const look = kind === 'message' && bare;
@@ -678,7 +726,7 @@ async function onPush(outer: NtfyPush, pc: Shown) {
     if (pc.n === 0 && (pc.later || look) && !(one(pc) && pc.fallback)) {
       const l = pc.later ? pc.later.g : byTopic;
       if (whole || !(gap || look)) await quiet(l && 'turn' in l ? (await db.get<Game>('games', l.id)) ?? l : l, pc);
-      else if (!pc.declarative) { pc.n++; if (!(await looking()) || await ios()) await notify(l, 'Something new in your games.', false, false, 'other', pc); }
+      else if (!pc.declarative) { pc.n++; if (!(await looking()) || await ios()) await notify(l, 'A move in one of your games.', false, false, 'other', pc); }
     }
     await badge();
     await withTimeout(flush(t.tr, randomHex(8), false, true, inflight), 2_000).catch(() => {});
@@ -693,6 +741,8 @@ async function onPush(outer: NtfyPush, pc: Shown) {
       if (routed) await withTimeout(parkAll({ ifAvailable: true, wait: false }), 8_000).catch(() => {});
     }
     await run(t, pc, gap || look, gap || look, decide, inflight);
+    // (A game of my other device's: brought here now, so her next move is told as any.)
+    if (elsewhere) await withTimeout(indexSync(), 15_000).catch(() => {});
     if (routed) await withTimeout(republish(routed.e, t), 10_000).catch(() => {});
     // The self-index (DESIGN §5): a game that began or ended here has its record written now, not at the next open (my
     // other device and a restore would wait for it) — last, with no page open (an open one writes its own).
@@ -733,7 +783,7 @@ const SLOT = /^t[A-Za-z0-9_-]{22}$/;
 /** The game whose own timer message this is, by its slot alone (a keyed tag only the game's two players compute): it may
  *  come on a player topic rotated since it was parked, still registered for its week. */
 async function timerGame(seq: string): Promise<Game | undefined> {
-  for (const g of await db.all<Game>('games')) if (g.state && await slot(g, 'me') === seq) return g;
+  for (const g of await db.all<Game>('games')) if (g.state && await slot(g, 'me').catch(() => '') === seq) return g;
 }
 
 /** DESIGN §5: the push handler notifies first — the generic notification raced against ~2 s, and again in `finally` if
@@ -747,14 +797,14 @@ async function handlePush(e: PushEvent) {
   const pc: Shown = { n: 0, declarative: !!proposed, until: proposed ? Date.now() + DECIDE - 1500 : undefined };
   let outer: NtfyPush = {};
   try { const raw = e.data ? e.data.json() : proposed?.data; outer = (typeof raw === 'string' ? JSON.parse(raw) : raw) ?? {}; } catch { /* not ntfy's JSON */ }
+  const decided = new Promise<void>(r => { pc.decided = r; });
+  const work = onPush(outer, pc).catch(err => db.log({ ev: 'push handler', msg: `error ${(err as Error)?.name ?? ''}: ${(err as Error)?.message ?? err} ${String((err as Error)?.stack ?? '').slice(0, 300)}` }));
+  let timer: ReturnType<typeof setTimeout> | undefined;
   if (proposed) {
     // WebKit shows a declarative push's notification — ours, or the Worker's — only once every waitUntil promise has
     // settled, and counts the event over after 10 s (2 s without its process termination delay: SWServer.cpp
     // defaultTerminationDelay, ServiceWorkerThread.cpp, read 2026-12-25): the event ends once what this push shows is
     // decided (onPush), or at DECIDE; the rest of the run (the ack, the catch-up) goes on while the worker lives.
-    const decided = new Promise<void>(r => { pc.decided = r; });
-    const work = onPush(outer, pc).catch(err => db.log({ ev: 'push handler', msg: `error ${(err as Error)?.name ?? ''}: ${(err as Error)?.message ?? err}` }));
-    let timer: ReturnType<typeof setTimeout> | undefined;
     await Promise.race([work, decided, new Promise<void>(r => { timer = setTimeout(r, DECIDE); })]);
     clearTimeout(timer);
     // (Ours or the Worker's, this push's one notification is shown now: whatever the rest of the run finds says no more.)
@@ -768,14 +818,14 @@ async function handlePush(e: PushEvent) {
   // revokes the subscription; how long iOS lets a push handler run is unmeasured — recheck at the iPhone test), and
   // nothing after it. (Cancelled once the handler is done: the event isn't held open for nothing.)
   let shown: Promise<void> | undefined;
-  const timer = setTimeout(() => { if (owed()) { pc.fallback = true; shown = generic(); } }, IOS_UA ? 10_000 : 2000);
-  try { await onPush(outer, pc); }
-  catch (err) {
-    await db.log({ ev: 'push handler', msg: `error ${(err as Error)?.name ?? ''}: ${(err as Error)?.message ?? err} ${String((err as Error)?.stack ?? '').slice(0, 300)}` }).catch(() => {});
-  } finally {
-    clearTimeout(timer);
-    if (owed()) { pc.fallback = true; await generic(); }
-  }
+  timer = setTimeout(() => { if (owed()) { pc.fallback = true; shown = generic(); } }, IOS_UA ? 10_000 : 2000);
+  // The event ends once what this push shows is decided, its ack sent; the rest goes on while the worker lives (Chrome: 30 s
+  // more). Chrome hands a worker its next push only once this one's event has ended — another game's move would wait out the
+  // timers' 5 s, a silent relay's 15 — and looks then for a notification of ours: none up (swiped away meanwhile), nor the
+  // app in sight, it posts its own, "This site has been updated in the background" (PROBES.md 2026-12-29).
+  await (IOS_UA ? work : Promise.race([work, decided]));
+  clearTimeout(timer);
+  if (owed()) { pc.fallback = true; await generic(); }
   await shown;
 }
 
@@ -783,19 +833,34 @@ self.addEventListener('push', e => e.waitUntil(handlePush(e)));
 
 // ---- a page's flush ----
 
+/** The last flush asked for, done or not (`sync` waits for it). */
+let flushing: Promise<unknown> = Promise.resolve();
+
 /** The page signed, wrote the outbox and published; `hidden`: it is going away, so this worker also publishes (its
  *  sockets may die with it). */
-async function onFlush(hidden: boolean) {
+async function onFlush(hidden: boolean, reconnected = false) {
   await loadClock();
-  const t = hidden ? transient() : null, inflight = new Set<string>(), t0 = Date.now();
-  try {
-    // (The push beside the relays, not behind the slowest: a relay a blocked network never reaches holds its open timeout.)
-    await Promise.all([t && withTimeout(flush(t.tr, randomHex(8), false, true, inflight), 20_000).catch(() => {}), pushAll()]);
-    // The backstop goes once the move is on relays (DESIGN §5): parked from here too, for a page closed at once.
-    await parkAll({ ifAvailable: true }).catch(() => {});
-    send({ t: 'changed' });
-    await drained(inflight, t0 + 20_000);
-  } finally { t?.close(); }
+  // (A "your turn" its move just answered: closed first — a page closed at once hadn't the time.)
+  await closeStale().catch(() => {});
+  // (If the app closed during a brief dead zone, retry every 5 s for ~100 s while an unanswered push or relay error
+  // remains: Chrome's Background Sync otherwise waits 5 min, and Firefox has none.)
+  for (const from = Date.now(); ; reconnected = true) {
+    const t = hidden ? transient() : null, inflight = new Set<string>(), t0 = Date.now();
+    try {
+      // (The push beside the relays, not behind the slowest: a relay a blocked network never reaches holds its open timeout.)
+      await Promise.all([t && withTimeout(flush(t.tr, randomHex(8), reconnected, true, inflight), 20_000).catch(() => {}), pushAll(reconnected)]);
+      // The backstop goes once the move is on relays (DESIGN §5): parked from here too, for a page closed at once.
+      await parkAll({ ifAvailable: true }).catch(() => {});
+      send({ t: 'changed' });
+      await drained(inflight, t0 + 20_000);
+    } finally { t?.close(); }
+    if (!hidden || Date.now() - from > 100e3 || await looking()) return;
+    const retryable = (await db.all<OutEntry>('outbox')).some(x => !x.offlineAt && now() - x.created < 600e3 && (
+      (!x.done && !x.worker && Object.values(x.relays).some(r => !r.ok && /^error:/.test(r.msg ?? '')))
+      || (pushOwed(x) && (!x.push?.tries?.length || x.push.tries.at(-1)!.status === 0))));
+    if (!retryable) return;
+    await sleep(5000);
+  }
 }
 
 /** The publishes still in flight past the success rule, waited for until `until` (closed before, they'd go unrecorded
@@ -818,21 +883,16 @@ async function onIntent(game: string, at: number) {
   await badge();
   // (Held: the device is offline — its next open sends it, after a catch-up.)
   if (signed === 'held') return;
-  const t = transient(), inflight = new Set<string>(), t0 = Date.now();
-  try {
-    // (The push beside the relays, not behind the slowest: WebKit stops a worker ~10 s after its page closed.)
-    await Promise.all([withTimeout(flush(t.tr, randomHex(8), false, true, inflight), 15_000).catch(() => {}), pushAll()]);
-    await parkAll({ ifAvailable: true }).catch(() => {});
-    await drained(inflight, t0 + 15_000);
-  } finally { t.close(); }
+  await onFlush(true);
 }
 
 self.addEventListener('message', e => {
-  const m = e.data as { t?: string; hidden?: boolean; force?: boolean; fresh?: boolean; retry?: boolean; also?: unknown; game?: unknown; at?: unknown };
+  const m = e.data as { t?: string; hidden?: boolean; reconnected?: boolean; force?: boolean; fresh?: boolean; retry?: boolean; also?: unknown; game?: unknown; at?: unknown };
   if (m?.t === 'intent' && typeof m.game === 'string' && typeof m.at === 'number') e.waitUntil(onIntent(m.game, m.at));
   // (`also`: unfinished games' own tables that aren't this build's — an older accounting module and leave table.)
-  if (m?.t === 'precache-later' && __PRECACHE_LATER__.length) e.waitUntil(precache([...__PRECACHE_LATER__, ...(Array.isArray(m.also) ? m.also : []).filter((u: unknown) => typeof u === 'string' && /^(e|d)\/[0-9a-f]{64}\/[\w.-]+$/.test(u))]).catch(() => {}));
-  if (m?.t === 'flush') e.waitUntil(onFlush(!!m.hidden));
+  if (m?.t === 'precache-later' && __PRECACHE_LATER__.length) e.waitUntil(precache([...__PRECACHE_LATER__, ...(Array.isArray(m.also) ? m.also : []).filter((u: unknown) => typeof u === 'string' && /^(e|d)\/[0-9a-f]{64}\/[\w.-]+$/.test(u))], true));
+  if (m?.t === 'flush') e.waitUntil(flushing = onFlush(!!m.hidden, !!m.reconnected));
+  if (m?.t === 'test') e.waitUntil(test().then(() => 'ok', x => String((x as Error)?.message || (x as Error)?.name || x)).then(s => e.ports[0]?.postMessage(s)));
   // (The new player's registration: its push subscription where pushes are allowed, else — at the Worker — its mailbox.)
   if (m?.t === 'identity') {
     resetIdentity();
@@ -857,6 +917,24 @@ self.addEventListener('message', e => {
 const keepFor = (e: ExtendableEvent) => (late: Promise<unknown>) => e.waitUntil(withTimeout(late, 60_000).catch(() => {}));
 
 
+/** The network is back after something was signed without it (games.ts handOver): out it goes, the app open or closed.
+ *  Rejected while any of it is left — not on relays, or (for a day: her endpoint may be gone for good) not pushed: Chrome
+ *  tries again some minutes later, three times in all. */
+self.addEventListener('sync', (e => {
+  const left = async () => (await db.all<OutEntry>('outbox')).some(x => !x.done || (pushOwed(x) && now() - x.created < 864e5));
+  (e as ExtendableEvent).waitUntil((async () => {
+    // (Asked for on every commit and hide, and with a network it comes at once: a visible page finishes its own publish
+    // first, and a hiding page's own flush usually leaves nothing.)
+    await flushing.catch(() => {});
+    await loadClock();
+    for (let i = 0; i < 10 && await looking() && await left(); i++) await sleep(500);
+    if (!(await left())) return;
+    const t = transient();
+    try { await run(t, undefined, true, false, undefined, undefined, true); } finally { t.close(); }
+    if (await left()) throw new Error('not out yet');
+  })());
+}) as EventListener);
+
 self.addEventListener('pushsubscriptionchange', (e => {
   (e as ExtendableEvent).waitUntil(register(self.registration, { resubscribe: true, force: true, hold: keepFor(e as ExtendableEvent) }));
 }) as EventListener);
@@ -865,10 +943,22 @@ self.addEventListener('notificationclick', e => {
   e.notification.close();
   const game = (e.notification.data as { game?: string } | null)?.game;
   const url = new URL(game ? '/#/g/' + game : '/', self.location.origin).href;
+  // (The app's own pages: another file of the site left open in a tab, the licence notices, can't show the game.)
+  const pages = async () => (await windows()).filter(w => new URL(w.url).pathname === '/');
   e.waitUntil((async () => {
-    const c = (await windows())[0];
-    // The page routes itself (navigate() works only on clients this worker controls).
-    if (c) { await c.focus(); c.postMessage({ t: 'open', game }); } else await self.clients.openWindow(url);
+    let c: WindowClient | undefined = (await pages())[0];
+    // The page routes itself (navigate() works only on clients this worker controls); told first so a waiting update
+    // reloads at the game's hash rather than the previous screen.
+    if (c) { c.postMessage({ t: 'open', game }); await c.focus(); }
+    // (Firefox for Android comes up on the tab last shown, another site's too: Fenix ignores a page's focus request —
+    // GeckoEngineSession.kt onFocusRequest, read 2026-12-27; recheck when it does something. So a page of ours that comes
+    // into sight is told, else the game gets a tab of its own.)
+    if (c && /Android.*Firefox\//.test(UA)) {
+      const inSight = async () => (await pages()).find(w => w.visibilityState === 'visible');
+      for (let i = 0; !(c = await inSight()) && i < 10; i++) await sleep(150);
+      c?.postMessage({ t: 'open', game });
+    }
+    if (!c) await self.clients.openWindow(url);
   })());
 });
 

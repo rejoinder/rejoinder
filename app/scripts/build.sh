@@ -5,10 +5,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 pnpm install --frozen-lockfile --silent
-pnpm exec tsc -p . && pnpm exec tsc -p tsconfig.sw.json
+pnpm exec tsc -p .
+pnpm exec tsc -p tsconfig.sw.json
 rm -rf .dev/build && mkdir -p .dev/build
 # "-dirty" when the build's inputs differ from the commit (app, crates, data): its report then can't name its source.
-dirty=$(git status --porcelain -- . ../crates ../data 2>/dev/null | head -1)
+dirty=$(git status --porcelain -- . ../crates ../data 2>/dev/null | head -1 || true)
 export VITE_BUILD="$(date -u +%Y%m%d.%H%M)-$(git rev-parse --short HEAD 2>/dev/null || echo nogit)${dirty:+-dirty}"
 # (Assigned before exported: `export X=$(cmd)` hides cmd's failure from set -e, and a build without its word lists or
 # leave table must not happen.)

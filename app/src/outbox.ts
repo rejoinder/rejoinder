@@ -13,7 +13,7 @@ import { sampleClock } from './clock';
 import { BUILD_RELAYS, type RelayRef, type Ep } from './config';
 import type { Game } from './model';
 import type { NostrEvent } from './referee';
-import { hex, utf8 } from './util';
+import { hex, utf8, fromUtf8, pinned } from './util';
 import { CLOSED } from './relay';
 import { exported } from './keys';
 
@@ -85,7 +85,8 @@ export function makeEntry(g: Game, e: NostrEvent, kind: OutEntry['kind'], o: { a
 }
 
 const BACKOFF = [2e3, 5e3, 15e3, 60e3, 300e3];
-const FUTURE = /future|too far|too late|creation date|created_at/i;
+/** A refusal of an event dated ahead: a clock's doing, never final. */
+export const FUTURE = /future|too far|too late|creation date|created_at/i;
 /** A relay that may still take the event: it did, it wasn't tried yet, or it answered with a refusal that isn't final
  *  (rate-limited, a clock). Unreachable (our "error:") and finally refused relays can't. */
 const canAccept = (r: RelayTry) => r.ok || r.tries === 0 || (!!r.msg && !/^error:/.test(r.msg) && r.next !== Infinity);
@@ -252,14 +253,9 @@ export const listHash = async (r: RelayTriple[]) => hex(new Uint8Array(await cry
 
 /** A list this build doesn't ship, by hash, from /d/ (DESIGN §5: never silently another list). */
 async function fetchList(h: string): Promise<RelayTriple[] | null | 'offline'> {
-  let res: Response;
-  try { res = await fetch(`/d/${h}/relays.txt`); } catch { return 'offline'; }
-  try {
-    if (!res.ok || (res.headers.get('Content-Type') ?? '').startsWith('text/html')) return null;
-    const text = await res.text();
-    if (hex(new Uint8Array(await crypto.subtle.digest('SHA-256', utf8(text)))) !== h) return null;
-    return text.split('\n').filter(Boolean).map(l => { const [u, op, sw] = l.split('\t'); return [u, op, sw ?? ''] as RelayTriple; });
-  } catch { return null; }
+  try { return fromUtf8(await pinned(`${h}/relays.txt`)).split('\n').filter(Boolean).map(l => { const [u, op, sw] = l.split('\t'); return [u, op, sw ?? ''] as RelayTriple; }); }
+  // (Not served here, or not that list; anything else is the network.)
+  catch (e) { return /: (missing|4\d\d|another hash)$/.test(String((e as Error)?.message)) ? null : 'offline'; }
 }
 
 /** An Offer's relay list from its terms: the build list's hash, a list by hash from /d/, or the list itself. */

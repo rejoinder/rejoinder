@@ -1,42 +1,26 @@
 {
   "attribution": {
-    "notices": {"file":"NOTICES.txt","sha256":"272fea09869afcbff7a7cc8c7dfb6dcb9056571785f1102081275e5de6ab53b9"},
+    "notices": {
+      "file": "NOTICES.txt",
+      "sha256": "272fea09869afcbff7a7cc8c7dfb6dcb9056571785f1102081275e5de6ab53b9"
+    },
     "text": "Rejoinder's Open word list is derived from the Wordnik Wordlist (MIT License, in NOTICES.txt). Words were added from, and checked against, ENABLE2K (public domain; Alan Beale and Mendel Cooper, originators), 12dicts (public domain; Alan Beale; its 2of12inf list draws on AGID, notice in NOTICES.txt), SCOWL (notice in NOTICES.txt), Linguabase (IDEA.org; CC0), wordfreq (Robyn Speer; data CC BY-SA 4.0) and Wiktionary (https://en.wiktionary.org; CC BY-SA 4.0) as extracted by wiktextract (Tatu Ylonen, LREC 2022) and published at https://kaikki.org; its two-letter words are those of Wikibooks' Scrabble/Two-Letter Words (CC BY-SA 4.0). The word list contains no text from these sources. The definitions files carry Wiktionary text (CC BY-SA 4.0, its own file; glosses excerpted, cut at 240 characters) and Open English WordNet text (CC BY 4.0), attributed in NOTICES.txt."
   },
   "blocklist": {
     "artifact": {
-      "by_length": [
-        [2,1],
-        [3,43],
-        [4,217],
-        [5,491],
-        [6,873],
-        [7,1407],
-        [8,1675],
-        [9,1629],
-        [10,1374],
-        [11,1025],
-        [12,597],
-        [13,319],
-        [14,179],
-        [15,76]
-      ],
       "bytes": 96480,
       "file": "open-v0.blocklist.txt.gz",
       "gzip_bytes": 25443,
       "gzip_sha256": "c905580216b0dd74e6262d671420f24c57512ac6518e77089a307b9f97b8679b",
       "sha256": "8df65795527a23ed9f0ce2bbe4d1540b4c5125f6ee889a1e8b3d7e93c4dd9dc0",
       "words": 9906
-    },
-    "meaning": "words a notification never spells: the list's vulgar words plus every string the sources know (Wiktionary headwords, their tables' forms, Linguabase's vocabulary) with a slur or vulgar tier, so a modified client's event can't spell one either; same format as the list"
+    }
   },
   "bots": {
     "max_len": 5,
-    "meaning": "the bots' vocabulary: the list minus vulgar words minus weak words of at most max_len letters (same format as the list; derivable from the list, vulgar and weak files)",
     "sha256": "778d1db44849201e89d8b311a56b3cebcf7baa5c0c90e7458ab73f14dc390d6c",
     "words": 192846
   },
-  "decisions_log": "open-v0.decisions.tsv.gz: WORD ⇥ action ⇥ detail ⇥ tier (slur, vulgar or clean: a dropped slur is a slur whatever rule dropped it first); drop (base word excluded, why), keep (base word kept although a rule matched: the override; or clean although its rules would flag it: a reviewed override or an inflection exemption, after 'clean:'), add (outside word admitted, its votes, and any such 'clean:' reason), reject (outside word with enough votes but excluded), vulgar / add vulgar / keep vulgar (flagged, the clause)",
   "definitions": {
     "fallback": {
       "artifact": {
@@ -65,22 +49,6 @@
   },
   "familiar": {
     "artifact": {
-      "by_length": [
-        [2,107],
-        [3,1116],
-        [4,4285],
-        [5,9421],
-        [6,18017],
-        [7,25463],
-        [8,31802],
-        [9,31220],
-        [10,24141],
-        [11,17559],
-        [12,12396],
-        [13,8430],
-        [14,5483],
-        [15,3406]
-      ],
       "bytes": 1903145,
       "file": "open-v0.familiar.txt.gz",
       "gzip_bytes": 745692,
@@ -89,10 +57,8 @@
       "words": 192846
     },
     "format": "gzip of uppercase A-Z words, one per line, each ending in \\n, in rank order (not sorted); each word of the bots' vocabulary once",
-    "licence": "CC BY-SA 4.0 (ranked with wordfreq's data, Robyn Speer; see NOTICES.txt)",
-    "meaning": "the familiarity-limited rungs' vocabularies (DESIGN §14): the whole bots' vocabulary, most familiar first (recipe [familiar]: the sum of their wordfreq Zipf rank and Linguabase familiarity rank, an inflection ranked with its lemma; the last lines, without either signal, by spelling); a k-word rung plays the first k lines"
+    "licence": "CC BY-SA 4.0 (ranked with wordfreq's data, Robyn Speer; see NOTICES.txt)"
   },
-  "format": "list, vulgar, weak: gzip of sorted unique uppercase A-Z words, 2-15 letters, one per line, each ending in \\n (the list is the tools' and leaves' input; games pin the graph)",
   "graph": {
     "artifact": {
       "bytes": 501848,
@@ -100,37 +66,10 @@
       "gzip_bytes": 348285,
       "gzip_sha256": "7e7fcdf94f566657e5dc8ffdd8f7eb9b6f5110ff34944708a18077b2ca64cc7f",
       "sha256": "2ef5d3d9d8b08d236ea67cde3e231bbc5ac4284305b60084a160709e2d4ad781"
-    },
-    "meaning": "the lexicon as shipped and pinned (DESIGN §3): the list's DAWG, its sha256 the pin, under d/<sha256>/ (data/d)"
+    }
   },
   "id": "open-v0",
-  "inflections": {
-    "inflection of a vulgar lemma, but rated G itself": 1,
-    "inflection of an offensive lemma whose offensive senses are another part of speech's": 17,
-    "inflection whose own Linguabase entry leads with an offensive term for a group": 3,
-    "inflection: its part of speech's senses mostly vulgar": 9,
-    "listed": 1,
-    "own entries (not checked)": 13394,
-    "own entries, tier unlike a lemma's (not checked)": 48,
-    "shares its lemmas' tier": 80922
-  },
   "list": {
-    "by_length": [
-      [2,107],
-      [3,1249],
-      [4,4997],
-      [5,11114],
-      [6,18133],
-      [7,25630],
-      [8,31980],
-      [9,31362],
-      [10,24236],
-      [11,17633],
-      [12,12448],
-      [13,8453],
-      [14,5498],
-      [15,3409]
-    ],
     "bytes": 1925769,
     "file": "open-v0.txt.gz",
     "gzip_bytes": 427613,
@@ -138,145 +77,10 @@
     "sha256": "5e426a1877fff86aab8e410c9c1f3b024a1980f13001c42935e3de267c4fb45c",
     "words": 196249
   },
-  "recipe": {"file":"recipe.toml","sha256":"0e02b8b0435dbb42fc6dd70ca5c17207033ba06b2b364f9fdbd5d768f11ff71e"},
-  "sources": [
-    {
-      "id": "wordnik",
-      "licence": "MIT, Copyright (c) 2020 Wordnik",
-      "role": "base list (entries matching ^[a-z]{2,15}$)",
-      "sha256": "bfd1b4eb4ade1ba81e84c7e24248b9a1aecec9d9baa427453b367a83e30e0451",
-      "url": "https://raw.githubusercontent.com/wordnik/wordlist/46e6215d0f90356afe9c8ba4be347e7e98cb425c/wordlist-20210729.txt",
-      "version": "github.com/wordnik/wordlist @ 46e6215d0f90356afe9c8ba4be347e7e98cb425c (2021-07-29)"
-    },
-    {
-      "id": "wiktionary",
-      "licence": "Wiktionary content CC BY-SA 4.0 / GFDL; used as evidence only, no text is copied into the list",
-      "role": "vote; part of speech, sense labels (region, dialect, abbreviation, slur, vulgar), inflection tables",
-      "sha256": "244dcdc56868d81dc60e3820657780c06fac2729a90e2c5ffbfa13e6f9ecad1d",
-      "url": "https://kaikki.org/dictionary/raw-wiktextract-data.jsonl.gz",
-      "version": "kaikki.org wiktextract raw dump, extracted 2026-10-21 by wiktextract c1bb342f3f3afb42e2200dea4dfc8bdc9fb0a4f4 from the enwiktionary dump of 2026-10-01"
-    },
-    {
-      "id": "linguabase-vocabulary",
-      "licence": "CC0 1.0",
-      "role": "vote (familiarity threshold), the familiarity floors and escapes, the well-attested flag, the familiar list's familiarity rank",
-      "sha256": "079137aeef5809d325e044b244bd7fce9d79524590f7ffec77025befa98d78a6",
-      "url": "https://huggingface.co/datasets/linguabase/linguabase/resolve/f67bb675e74d9389fe6b242c5b2427e5d19c5530/vocabulary/vocabulary.full.tsv.gz",
-      "version": "Linguabase (IDEA.org), huggingface.co/datasets/linguabase/linguabase @ f67bb675e74d9389fe6b242c5b2427e5d19c5530"
-    },
-    {
-      "id": "linguabase-scores_labels",
-      "licence": "CC0 1.0",
-      "role": "content_rating and sensitivity (slur and vulgar tiers)",
-      "sha256": "deb8f8551b7b67496635fd730a61033d0ed1fcd6ac3370f4adb78037a83757ad",
-      "url": "https://huggingface.co/datasets/linguabase/linguabase/resolve/f67bb675e74d9389fe6b242c5b2427e5d19c5530/scores_labels/scores_labels.full.tsv.gz",
-      "version": "Linguabase (IDEA.org), huggingface.co/datasets/linguabase/linguabase @ f67bb675e74d9389fe6b242c5b2427e5d19c5530"
-    },
-    {
-      "id": "linguabase-definitions",
-      "licence": "CC0 1.0",
-      "role": "first sentences: the non-word test of the Linguabase vote and the slur-leads test; R/X-rated words' whole definitions: what the rating is about (vulgar_topics)",
-      "sha256": "cee49f88e1b4ca4cf9ca13898afb6fcacbd9d97edb1815ae1cb4b376e2ddb178",
-      "url": "https://huggingface.co/datasets/linguabase/linguabase/resolve/f67bb675e74d9389fe6b242c5b2427e5d19c5530/definitions/definitions.full.tsv.gz",
-      "version": "Linguabase (IDEA.org), huggingface.co/datasets/linguabase/linguabase @ f67bb675e74d9389fe6b242c5b2427e5d19c5530"
-    },
-    {
-      "id": "linguabase-word_families",
-      "licence": "CC0 1.0",
-      "role": "vote for inflections of admitted lemmas (core tier: false cognates removed upstream)",
-      "sha256": "cc1850272adee0bb386eafed60daa7f6b03a8602bc0c507a7a60f26d55f04dfa",
-      "url": "https://huggingface.co/datasets/linguabase/linguabase/resolve/f67bb675e74d9389fe6b242c5b2427e5d19c5530/word_families/word_families.core.tsv.gz",
-      "version": "Linguabase (IDEA.org), huggingface.co/datasets/linguabase/linguabase @ f67bb675e74d9389fe6b242c5b2427e5d19c5530"
-    },
-    {
-      "id": "enable2k",
-      "licence": "Public domain (WORD.LST, per its README)",
-      "role": "vote; North American attestation (dialect override)",
-      "sha256": "44e2dd5c16c14336e8d4075a2f625af55a47cbb8b9f9ebcb7fcc3b5b1e1f0e5e",
-      "url": "https://web.archive.org/web/20090122025747id_/http://personal.riverusers.com/~thegrendel/enable2k.zip",
-      "version": "ENABLE2K (2000-04-14), WORD.LST; Internet Archive copy of the original distribution"
-    },
-    {
-      "id": "12dicts",
-      "licence": "Public domain (acknowledgement requested); 2of12inf draws on AGID (SCOWL's licence)",
-      "role": "vote; North American attestation from 2of12inf (dialect override)",
-      "sha256": "64ac1d35acb66b550c7ebc56e080b62e0bad8f5984d72059dc2e05ac48780e52",
-      "url": "http://downloads.sourceforge.net/wordlist/12dicts-6.0.2.zip",
-      "version": "12dicts 6.0.2 (Alan Beale, June 2016): American/2of12inf.txt, International/3of6game.txt"
-    },
-    {
-      "id": "scowl-pre",
-      "licence": "MIT-like (Copyright Kevin Atkinson and contributors; component notices in its Copyright file)",
-      "role": "vote (independent provenance only); USAGE-NOTE offensive-1/2 and vulgar-1/3",
-      "sha256": "c4f5cfaabce46bc6fe151c2aa29b121425aa045a14166ed6daaffe2cc872f0f3",
-      "url": "https://raw.githubusercontent.com/en-wl/wordlist/7e99edab8e32f9f9ea2b15f249ca8d4d67237410/data/scowl-pre.txt",
-      "version": "SCOWL v2 / ESDB, github.com/en-wl/wordlist @ 7e99edab8e32f9f9ea2b15f249ca8d4d67237410 (rel-2026.02.25)"
-    },
-    {
-      "id": "scowl-basic",
-      "licence": "MIT-like (Copyright Kevin Atkinson and contributors; component notices in its Copyright file)",
-      "role": "SCOWL merge file (same use as scowl-pre)",
-      "sha256": "cc145cb68bdffcf51c3c5696e6598f06e5728d57b5b1e647f85354a6803c0ed2",
-      "url": "https://raw.githubusercontent.com/en-wl/wordlist/7e99edab8e32f9f9ea2b15f249ca8d4d67237410/data/basic",
-      "version": "SCOWL v2 / ESDB, github.com/en-wl/wordlist @ 7e99edab8e32f9f9ea2b15f249ca8d4d67237410 (rel-2026.02.25)"
-    },
-    {
-      "id": "scowl-coca",
-      "licence": "MIT-like (Copyright Kevin Atkinson and contributors; component notices in its Copyright file)",
-      "role": "SCOWL merge file (same use as scowl-pre)",
-      "sha256": "f03e766ed6b82be6af5e5ae266907400ae34caa2776cede632f24faceebf3e98",
-      "url": "https://raw.githubusercontent.com/en-wl/wordlist/7e99edab8e32f9f9ea2b15f249ca8d4d67237410/data/coca",
-      "version": "SCOWL v2 / ESDB, github.com/en-wl/wordlist @ 7e99edab8e32f9f9ea2b15f249ca8d4d67237410 (rel-2026.02.25)"
-    },
-    {
-      "id": "scowl-coca_llm",
-      "licence": "MIT-like (Copyright Kevin Atkinson and contributors; component notices in its Copyright file)",
-      "role": "SCOWL merge file (same use as scowl-pre)",
-      "sha256": "6b24328f43a2afc36ba50ed4541debf86a79dc7ea2659ffb4ce098522584fe63",
-      "url": "https://raw.githubusercontent.com/en-wl/wordlist/7e99edab8e32f9f9ea2b15f249ca8d4d67237410/data/coca_llm",
-      "version": "SCOWL v2 / ESDB, github.com/en-wl/wordlist @ 7e99edab8e32f9f9ea2b15f249ca8d4d67237410 (rel-2026.02.25)"
-    },
-    {
-      "id": "scowl-extra",
-      "licence": "MIT-like (Copyright Kevin Atkinson and contributors; component notices in its Copyright file)",
-      "role": "SCOWL merge file (same use as scowl-pre)",
-      "sha256": "6724d75dd64bb99847e7e588a97d99830e20930b956d51dcd102361d7f590b78",
-      "url": "https://raw.githubusercontent.com/en-wl/wordlist/7e99edab8e32f9f9ea2b15f249ca8d4d67237410/data/extra",
-      "version": "SCOWL v2 / ESDB, github.com/en-wl/wordlist @ 7e99edab8e32f9f9ea2b15f249ca8d4d67237410 (rel-2026.02.25)"
-    },
-    {
-      "id": "scowl-signature",
-      "licence": "MIT-like (Copyright Kevin Atkinson and contributors; component notices in its Copyright file)",
-      "role": "SCOWL merge file (same use as scowl-pre)",
-      "sha256": "1df0c11e0134c8a1db9d338d130bb49779eed3cb1f0c5a7af444dd656b50caac",
-      "url": "https://raw.githubusercontent.com/en-wl/wordlist/7e99edab8e32f9f9ea2b15f249ca8d4d67237410/data/signature",
-      "version": "SCOWL v2 / ESDB, github.com/en-wl/wordlist @ 7e99edab8e32f9f9ea2b15f249ca8d4d67237410 (rel-2026.02.25)"
-    },
-    {
-      "id": "wordfreq",
-      "licence": "code Apache-2.0; data CC BY-SA 4.0 (Wikipedia, subtitles, news, books, web, Reddit, Twitter); used as evidence; open-v0.familiar.txt.gz is ranked with it (CC BY-SA 4.0, no frequencies copied)",
-      "role": "corpus attestation: [short] absent rule (4 letters) and second vote (5 letters); the familiar list's frequency rank",
-      "sha256": "4b1c6ecffc6198be3396d5cf871c4423ca71c907c231348d352dd54d62b97473",
-      "url": "https://files.pythonhosted.org/packages/24/61/62835c475d69872d30689f284497853fe33fe1d6dd18f57346d13305861d/wordfreq-3.1.1-py3-none-any.whl",
-      "version": "wordfreq 3.1.1 (Robyn Speer, frozen 2021 snapshot), wordfreq/data/large_en.msgpack.gz"
-    },
-    {
-      "id": "wikibooks-two-letter",
-      "licence": "CC BY-SA 4.0 (Wikibooks contributors); used as a gate, no text copied",
-      "role": "two-letter gate: the words of its 'Tournament Word List' section (HTML comments stripped)",
-      "sha256": "a3b65c4ace6341454bd4dc3dc1e3f33bca125e71f39a50a8a6a17e57b0c06f20",
-      "url": "https://en.wikibooks.org/w/index.php?title=Scrabble/Two-Letter_Words&oldid=4672727&action=raw",
-      "version": "Wikibooks, Scrabble/Two-Letter Words, revision 4672727 (pinned before the page's 2026-09-26/28 vandalism)"
-    },
-    {
-      "id": "open-english-wordnet",
-      "licence": "CC BY 4.0 (Open English WordNet contributors; derived from Princeton WordNet 3.0)",
-      "role": "definitions, second after Wiktionary",
-      "sha256": "9ca6d1dcb75f822fdd66617f7d9da48142ace38dd544d6ad5e2feca1674ad3fe",
-      "url": "https://github.com/globalwordnet/english-wordnet/releases/download/2025-edition/english-wordnet-2025.xml.gz",
-      "version": "Open English WordNet 2025 edition (LMF XML)"
-    }
-  ],
+  "recipe": {
+    "file": "recipe.toml",
+    "sha256": "0e02b8b0435dbb42fc6dd70ca5c17207033ba06b2b364f9fdbd5d768f11ff71e"
+  },
   "tier_overrides": {
     "entries": 65,
     "file": "tier-overrides.tsv",
@@ -284,27 +88,22 @@
   },
   "vulgar": {
     "artifact": {
-      "by_length": [[3,10],[4,55],[5,98],[6,116],[7,167],[8,178],[9,142],[10,95],[11,74],[12,52],[13,23],[14,15],[15,3]],
       "bytes": 9277,
       "file": "open-v0.vulgar.txt.gz",
       "gzip_bytes": 2657,
       "gzip_sha256": "65823d7c7bcc70a808ca649bf21b1438261e3873ef4969bca089fdc0484d78c6",
       "sha256": "19434352649a2a3f69ca30f0ea6b36d05c96fa17b7b5f42d5ec543c291828219",
       "words": 1028
-    },
-    "meaning": "subset of the list: valid, never played by bots, removed by the family filter"
+    }
   },
   "weak": {
     "artifact": {
-      "by_length": [[3,123],[4,664],[5,1607]],
       "bytes": 13454,
       "file": "open-v0.weak.txt.gz",
       "gzip_bytes": 4584,
       "gzip_sha256": "3e2cb0cc496fa6e572f299230a4f94ee69be92fae553ec603ba46056bb46b5b4",
       "sha256": "e65de45142091e9542f71de3b6e1dc1de7e6131c71a9436b309b18235fab9855",
       "words": 2394
-    },
-    "meaning": "the list's words of <= 5 letters without the strong-evidence flag ('well-attested': in enable2k, Linguabase familiarity >= 0.4, or an inflection of a two-letter word); bots, review's well-attested suggestion and shared answers never use them (they use the bots' vocabulary)"
-  },
-  "wiktionary_slim_content_sha256": "091705296a6673c8409bf2e3b782b2cf2c3be16465c7d15b38e8c47ea259e47a"
+    }
+  }
 }

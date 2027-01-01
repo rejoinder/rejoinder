@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 D=$PWD/.dev
 mkdir -p "$D"
 pnpm install --frozen-lockfile --silent
-trap 'kill 0' EXIT INT TERM
+trap 'trap - EXIT INT TERM; kill 0' EXIT INT TERM
 
 for i in 1 2 3; do
   mkdir -p "$D/relay$i"
@@ -36,7 +36,7 @@ for i in 1; do
   ntfy serve --config "$D/ntfy$i/server.yml" --listen-http 127.0.0.1:809$i --base-url http://localhost:809$i \
     --cache-file "$D/ntfy$i/cache.db" --web-push-file "$D/ntfy$i/webpush.db" \
     --web-push-public-key "$pub" --web-push-private-key "$priv" --web-push-email-address dev@localhost \
-    --visitor-request-limit-exempt-hosts 127.0.0.1 --log-level "${NTFY_LOG:-info}" \
+    --visitor-request-limit-exempt-hosts 127.0.0.1 --visitor-topic-creation-limit-burst 0 --log-level "${NTFY_LOG:-info}" \
     > "$D/ntfy$i/log" 2>&1 &
   declare "VAPID$i=$pub"
 done

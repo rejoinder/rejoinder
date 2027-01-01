@@ -32,14 +32,30 @@ type Exports = {
   call(op: number, ptr: number, len: number): bigint;
 };
 
+/** Chrome and Edge before 115 refuse to compile or instantiate a module over 4 KB synchronously on a page's main thread
+ * (asked once with an empty 5 KB module via a custom section). */
+let noSync: boolean | undefined;
+function refusesSync(): boolean {
+  if (noSync !== undefined) return noSync;
+  const m = new Uint8Array(5008);
+  m.set([0, 97, 115, 109, 1, 0, 0, 0, 0, 133, 39]);
+  try { new (WebAssembly.Module as unknown as new (b: BufferSource) => WebAssembly.Module)(m); return noSync = false; } catch (e) { return noSync = e instanceof RangeError; }
+}
+
 export class Referee {
   readonly module: WebAssembly.Module;
+  private readonly ahead: Exports[];
   private ex: Exports | null = null;
   private words: Uint8Array | null = null;
   private wordsHash: Uint8Array | null = null;
 
-  private constructor(module: WebAssembly.Module) {
+  private constructor(module: WebAssembly.Module, ahead: Exports[] = []) {
     this.module = module;
+    this.ahead = ahead;
+  }
+
+  private async makeAhead(): Promise<void> {
+    while (this.ahead.length < 2) this.ahead.push((await WebAssembly.instantiate(this.module, {})).exports as unknown as Exports);
   }
 
   /** A module's bytes (fetched, or the service worker's cache), checked against `sha256` — its content hash (hex), the
@@ -49,7 +65,9 @@ export class Referee {
     if (hex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))) !== sha256) {
       throw new Error("referee module hash mismatch");
     }
-    return new Referee(await WebAssembly.compile(bytes));
+    const r = new Referee(await WebAssembly.compile(bytes));
+    if (refusesSync()) await r.makeAhead();
+    return r;
   }
 
   /** Raw call: returns the op's output or throws RefereeError. A trap (WebAssembly.RuntimeError) discards the
@@ -73,7 +91,9 @@ export class Referee {
   }
 
   private instantiate(): Exports {
-    const ex = new WebAssembly.Instance(this.module, {}).exports as unknown as Exports;
+    const made = this.ahead.pop();
+    if (made) this.makeAhead().catch(() => {});
+    const ex = made ?? new WebAssembly.Instance(this.module, {}).exports as unknown as Exports;
     this.ex = ex;
     if (this.words) {
       try { this.wordsHash = this.call(op.loadWordList, this.words).slice(); }
@@ -107,7 +127,7 @@ export class Referee {
   withLexicon(hash: string, bytes: () => Uint8Array): Referee {
     let r = this.lexicons.get(hash);
     if (!r) {
-      r = new Referee(this.module);
+      r = new Referee(this.module, this.ahead);
       if (hex(r.setWordList(bytes())) !== hash) throw new Error("lexicon bytes don't match their hash");
       this.lexicons.set(hash, r);
     }

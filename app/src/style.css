@@ -5,24 +5,27 @@
 @font-face { font-family: 'Atkinson Hyperlegible Next'; font-style: normal; font-display: swap; font-weight: 700;
   src: url('../node_modules/@fontsource/atkinson-hyperlegible-next/files/atkinson-hyperlegible-next-latin-700-normal.woff2') format('woff2'); }
 /* Hidden until main.tsx confirms we are not framed (clickjacking defence without frame-ancestors). */
-html:not(.top) body { display: none; }
+html:not(.top) #root { display: none; }
+/* (Its script lost on the way, or none allowed: said after a while — words only, nothing to click in a frame.) */
+html:not(.top) body::after { content: 'Rejoinder couldn’t load. Check your connection, and that JavaScript is on, then reload the page.'; display: block; padding: 24px 16px; animation: late 15s step-end; }
 
 :root {
   color-scheme: light dark;
-  /* Our own palette (DESIGN §1): slate and copper — not Scrabble's premium colours or beige tiles, not Crossplay's
-     yellow / green / blue / purple. */
+  /* Slate and copper palette (DESIGN §1). */
   --bg: #11171c; --fg: #ecf0f2; --muted: #9aa6ae; --card: #1b232a; --line: #2c3740; --accent: #f08a4b; --on-accent: #1a0d04; --warn: #e0a43a; --bad: #e86a64;
-  --tile: #e6eaed; --tile-fg: #182128; --tile-blank: #5c6770;
-  font-family: 'Atkinson Hyperlegible Next', system-ui, sans-serif; font-size: 16px; line-height: 1.4;
+  --tile: #e6eaed; --tile-fg: #182128; --tile-blank: #5c6770; --tile-mark: #b4500f;
+  font-family: 'Atkinson Hyperlegible Next', system-ui, sans-serif; line-height: 1.4;
 }
+/* iPhone Safari enlarges landscape text on its own; on Android this rule would switch the player's own size off. */
+@supports (-webkit-touch-callout: none) { html { -webkit-text-size-adjust: 100%; } }
 @media (prefers-color-scheme: light) {
   :root { --bg: #f5f6f7; --fg: #182128; --muted: #5b6770; --card: #ffffff; --line: #d9dee2; --accent: #b4500f; --on-accent: #ffffff; --warn: #8f5a00; --bad: #b8322c;
-    --tile: #33414c; --tile-fg: #ffffff; --tile-blank: #b9c5cd; }
+    --tile: #33414c; --tile-fg: #ffffff; --tile-blank: #b9c5cd; --tile-mark: #f08a4b; }
 }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--fg); }
 main { max-width: 760px; margin: 0 auto; padding: 16px; }
-header { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
+header { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-bottom: 12px; }
 header h1 { font-size: 1.3rem; margin: 0; flex: 1; }
 header a, a { color: var(--accent); }
 /* (A 32-character name without a space, a chat line, a link: wrapped anywhere rather than past a 360 px screen.) */
@@ -31,16 +34,20 @@ header a, a { color: var(--accent); }
 .muted { color: var(--muted); font-size: 0.9rem; }
 .banner { border-color: var(--warn); }
 .ok { color: var(--accent); } .warn { color: var(--warn); } .bad { color: var(--bad); }
-button { font: inherit; padding: 8px 14px; border-radius: 6px; border: 1px solid var(--line); background: var(--card); color: var(--fg); cursor: pointer; }
-button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+button { font: inherit; padding: 8px 14px; border-radius: 6px; border: 1px solid var(--line); background: var(--card); color: var(--fg); cursor: pointer; touch-action: manipulation; }
+button.primary, a.button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+/* Confirm tap (DESIGN §7c): distinct teal fill + crisp border so the second tap is unmistakable in light, dark & hc. */
+button.primary.confirm { background: #2d6b61; border-color: var(--fg); color: #ffffff; font-weight: 700; box-shadow: inset 0 0 0 1px #2d6b61, inset 0 0 0 3px var(--fg); }
+@media (prefers-color-scheme: light) { button.primary.confirm { background: #1c5a52; border-color: #182128; color: #ffffff; box-shadow: inset 0 0 0 1px #1c5a52, inset 0 0 0 3px #ffffff; } }
 button:disabled { opacity: 0.5; cursor: default; }
-input, select { font: inherit; padding: 8px; border-radius: 6px; border: 1px solid var(--line); background: var(--card); color: var(--fg); min-height: 40px; }
+/* (iOS Safari zooms the page into a field whose text is under 16 px, including at small OS text sizes.) */
+input, select { font: inherit; font-size: max(1rem, 16px); padding: 8px; border-radius: 6px; border: 1px solid var(--line); background: var(--card); color: var(--fg); min-height: 40px; max-width: 100%; }
 select { cursor: pointer; }
 label.field { display: block; font-size: 0.85rem; color: var(--muted); margin-bottom: 4px; }
 .card > :first-child { margin-top: 0; } .card > :last-child { margin-bottom: 0; }
 .card h2 { font-size: 1.1rem; margin: 0 0 8px; }
 .card p { margin: 8px 0; }
-h3.section { font-size: 0.95rem; color: var(--muted); font-weight: 600; margin: 18px 0 4px; }
+h2.section, h3.section { font-size: 0.95rem; color: var(--muted); font-weight: 600; margin: 18px 0 4px; }
 /* A card that is a link (a game, the daily puzzle, an accept): one block, its text in the card's colours, an arrow. */
 a.card { display: block; position: relative; padding-right: 32px; text-decoration: none; color: inherit; }
 a.card::after { content: '›'; position: absolute; right: 14px; top: 50%; transform: translateY(-50%); font-size: 1.4rem; color: var(--muted); }
@@ -52,24 +59,29 @@ td, th { text-align: left; padding: 3px 6px; border-bottom: 1px solid var(--line
 .gap-top { margin-top: 8px; }
 .paces button { flex: 1 1 auto; }
 .paces select { flex: 1 1 100%; max-width: 100%; }
-#name { width: 100%; }
+#name, #for { width: 100%; }
 p.big { font-size: 1.15rem; font-weight: 600; margin: 4px 0; }
-table.moves td:last-child { font-size: 0.78rem; color: var(--muted); }
 header a { font-size: 0.85rem; }
 
 /* Board (DESIGN §8): sized to the viewport, ~24 px cells on a 390 px phone; premium squares carry text labels. */
 /* Only what can be dragged takes over the touch: the page still scrolls from anywhere else. */
 .board-wrap { user-select: none; -webkit-user-select: none; }
-.board { touch-action: manipulation; }
 .rack .tile, .sq .tile.fresh { touch-action: none; }
-.board { display: grid; gap: 1px; background: var(--line); border: 1px solid var(--line); width: min(100%, 560px); margin: 0 auto; aspect-ratio: 1; }
+/* No pull-to-refresh, nor a sideways swipe back, with tiles placed: a finger landing beside a tile near an edge won't
+   trigger navigation (and on the puzzle, placed tiles aren't persisted across reloads). */
+html:has(.tile.fresh) { overscroll-behavior: contain; }
+.board-viewport { overflow: clip; border: 1px solid var(--line); touch-action: pan-y; -webkit-tap-highlight-color: transparent; width: min(100%, 560px); max-width: 100%; aspect-ratio: 1; margin: 0 auto; }
+.board-viewport.zoomed { touch-action: none; }
+.board-viewport.paged { touch-action: manipulation; }
+.board { display: grid; gap: 1px; background: var(--line); width: 100%; transform-origin: 0 0; }
+.board.smooth { transition: transform 180ms ease-out; }
+@media (prefers-reduced-motion: reduce) { .board.smooth { transition: none; } }
 .sq { position: relative; background: var(--card); display: flex; align-items: center; justify-content: center; aspect-ratio: 1; cursor: pointer; min-width: 0; }
 /* (Labels at full strength: at 7–11 px they need WCAG AA's 4.5:1 on every premium, in both schemes.) */
-.sq .prem { font-size: clamp(7px, 2.2vw, 11px); font-weight: 700; }
+.sq .prem { font-weight: 700; }
 /* Premiums (DESIGN §1, §8: colour-blind-safe, labelled): letter premiums in copper, word premiums in teal, each darker
-   (light scheme) or brighter (dark scheme) as it multiplies more — copper against teal is the orange/blue-green pair
-   protan, deutan and tritan vision all keep apart, with the label besides. Neither Scrabble's light blue, dark blue,
-   pink or red nor Crossplay's yellow, green, blue or purple. */
+   (light scheme) or brighter (dark scheme) as it multiplies more — copper against teal separates for protan, deutan and
+   tritan vision, with text labels besides. */
 /* (Dark unless the system asks for light, as :root.) */
 .sq.l2 { background: #4a3021; } .sq.l3 { background: #87481f; } .sq.l4 { background: #bd5619; color: #fff; }
 .sq.w2 { background: #21433e; } .sq.w3 { background: #2d6b61; } .sq.w4 { background: #348276; color: #fff; }
@@ -77,10 +89,11 @@ header a { font-size: 0.85rem; }
   .sq.l2 { background: #f5dcc6; } .sq.l3 { background: #e39a62; } .sq.l4 { background: #9c430d; }
   .sq.w2 { background: #9fd0c6; } .sq.w3 { background: #4f9e92; } .sq.w4 { background: #1c5a52; }
 }
-.sq.star .prem { font-size: clamp(10px, 3vw, 16px); }
 .sq.cur { outline: 2px dashed currentColor; outline-offset: -2px; }
-.sq.cur::after { content: '→'; position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-size: clamp(12px, 3.6vw, 18px); font-weight: 700; color: currentColor; }
+.sq.cur::after { content: '→'; position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 4.3cqi; font-weight: 700; color: currentColor; }
 .sq.cur.down::after { content: '↓'; }
+/* (The arrow in the label's place: its colour still says which premium.) */
+.sq.cur .prem { visibility: hidden; }
 .sq.drop { outline: 3px solid var(--accent); outline-offset: -3px; }
 .tile { display: flex; align-items: center; justify-content: center; position: relative; width: 100%; height: 100%; border-radius: 3px;
   background: var(--tile); color: var(--tile-fg); font-weight: 700; font-size: clamp(11px, 3.6vw, 20px); border: 0; padding: 0; }
@@ -88,96 +101,108 @@ header a { font-size: 0.85rem; }
 /* A blank's letter: lighter and slanted (not the accent, which marks moves). */
 .tile.blank { color: var(--tile-blank); font-style: italic; }
 /* The last move: a copper bar along the tile's top (a shape, not colour alone; clear of the value at the foot). */
-.tile.arrived { box-shadow: inset 0 0.24em 0 var(--accent); }
+.tile.arrived { box-shadow: inset 0 0.24em 0 var(--tile-mark); }
 .tile.anim { animation: arrive 0.45s ease-out both; }
 /* (Reduced motion: the arrival stays highlighted, without the movement.) */
 @media (prefers-reduced-motion: reduce) { .tile.anim { animation: none; } }
-.tile.fresh { box-shadow: inset 0 0 0 3px var(--accent), 0 2px 4px rgba(0, 0, 0, 0.3); transform: translateY(-1px); }
+.tile.fresh { box-shadow: inset 0 0 0 2px var(--tile-mark), 0 2px 4px rgba(0, 0, 0, 0.3); transform: translateY(-1px); }
 @keyframes arrive { from { transform: translateY(-60%) scale(1.4); opacity: 0; } to { transform: none; opacity: 1; } }
 .rack { display: flex; gap: 4px; justify-content: center; margin: 10px auto 6px; max-width: 420px; }
 .rack .tile { width: 13%; max-width: 48px; aspect-ratio: 1; height: auto; font-size: clamp(16px, 5vw, 24px); cursor: grab; }
-.rack .tile.sel { outline: 3px solid var(--accent); transform: translateY(-4px); }
+.rack .tile.sel, .exchange .tile.sel { outline: 3px solid var(--accent); transform: translateY(-4px); }
 .rack .tile.lifted { opacity: 0.35; }
 .rack .slot { width: 13%; max-width: 48px; aspect-ratio: 1; border-radius: 3px; border: 1px dashed var(--line); }
-.tile.ghost { box-shadow: 0 4px 10px rgba(0, 0, 0, 0.35); opacity: 1; }
+.tile.ghost { box-shadow: 0 4px 10px rgba(0, 0, 0, 0.35); }
 @media (max-width: 480px) {
   main { padding: 8px; }
-  .card:has(.board) { padding: 8px 4px; }
-  .board .tile sub { font-size: 0.4em; }
   .sq .prem { font-weight: 800; }
-  .board-actions button { min-height: 44px; }
 }
-.board-actions .spacer { flex: 1; }
 .tile.ghost { position: fixed; left: 0; top: 0; width: 36px; height: 36px; will-change: transform; pointer-events: none; z-index: 10; opacity: 0.9; font-size: 22px; }
 button.link { border: 0; background: none; color: var(--accent); padding: 0; text-decoration: underline; }
 button.link.muted { color: var(--muted); }
-ol.phrase { columns: 2; font-size: 1.15rem; font-weight: 600; padding: 10px 10px 10px 36px; border: 1px dashed var(--line); border-radius: 6px; margin: 8px 0; }
+ol.phrase { columns: 6.5em 2; font-size: 1.15rem; font-weight: 600; padding: 10px 10px 10px 2em; border: 1px dashed var(--line); border-radius: 6px; margin: 8px 0; }
 ol.phrase li { margin: 2px 0; }
 label.check { display: flex; gap: 10px; align-items: center; min-height: 44px; }
-label.check input { width: 22px; height: 22px; min-height: 0; flex: none; }
-header nav { display: flex; gap: 14px; align-items: baseline; }
+label.check input { width: 22px; height: 22px; min-height: 0; flex: none; accent-color: var(--accent); }
+header nav { display: flex; flex-wrap: wrap; gap: 14px; align-items: baseline; }
 header nav a.here { font-weight: 700; text-decoration: none; }
 .small { font-size: 0.8rem; }
 a.button { display: inline-block; padding: 8px 14px; border-radius: 6px; border: 1px solid var(--line); text-decoration: none; color: var(--fg); }
 .sq:focus-visible { outline: 3px solid var(--accent); outline-offset: -3px; z-index: 1; }
-.blank-pick { margin-top: 8px; padding: 8px; border: 1px solid var(--line); border-radius: 6px; }
+.blank-pick { border: 1px solid var(--line); }
 .blank-pick .letters { display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px; margin: 6px 0; }
 .blank-pick .letters button { min-height: 40px; padding: 0; font-weight: 700; }
 .center { text-align: center; }
-.scorebar { display: flex; justify-content: space-between; align-items: baseline; font-weight: 600; margin-bottom: 4px; }
+.scorebar { align-items: baseline; font-weight: 600; }
 .exchange .tile { width: 40px; height: 40px; }
-.card.game { padding: 8px; }
-.status { display: block; font-size: 1.05rem; color: var(--fg); font-weight: 600; margin: 4px 0; min-height: 2.7em; }
-.lastmove { margin: 2px 0 6px; color: var(--fg); font-size: 1rem; }
+.exchange .row { margin-top: 8px; }
+.card.game { padding: 8px; --st: min(1.05rem, 4.9vmin, 20px); }
+/* (The turn's lines and buttons grow only so far with the player's text size: on a phone they would shrink the board, push Play off
+   the screen and cut its label.) */
+.status { display: block; font-size: var(--st); color: var(--fg); font-weight: 600; }
+.card.game .lastmove { margin: 2px 0 6px; color: var(--fg); font-size: min(1rem, 4.8vmin, 22px); }
+.card.game .lastmove.bad { color: var(--bad); }
 p.resign button.link { color: var(--bad, #b3261e); }
-.legend { text-align: center; margin: 4px 0; }
-p.resign { text-align: right; margin: 14px 0 0; }
+p.resign button.link.muted { color: var(--muted); }
+.card.game .legend { text-align: center; margin: 4px 0; }
+p.resign { text-align: right; }
 button.primary:disabled { opacity: 1; background: var(--line); color: var(--muted); border-color: var(--line); }
+@media (prefers-color-scheme: light) { button.primary:disabled { color: #4a555d; } }
 .contents { display: contents; }
 
 /* Bigger screens (DESIGN §8: tablets, unfolded foldables, desktops): the board as large as the screen allows. */
-main:has(.card.game) { max-width: 1240px; }
+main:has(.card.game) { max-width: 1440px; }
 
-/* Landscape: the rack and the turn's controls beside the board. */
-@media (min-width: 700px) and (min-aspect-ratio: 5/4) {
+/* Landscape & unfolded foldables: the rack and the turn's controls beside the board. */
+@media (min-width: 600px) and (min-aspect-ratio: 9/10) {
   .card.game .rack { justify-content: flex-start; margin: 10px 0; }
-  .card.game .rack .tile, .card.game .rack .slot { width: 50px; font-size: 26px; }
+  .card.game .rack .tile, .card.game .rack .slot { width: min(13%, 50px); font-size: min(7cqi, 26px); }
 }
 /* Everywhere: Play is the one big button, on its own row under the others; Resign well away from it. */
-.card.game .board-actions .spacer { display: none; }
-.card.game .board-actions .play { flex: 1 1 100%; min-height: 48px; font-size: 1.1rem; }
-.card.game p.resign { margin-top: 36px; }
+.card.game .board-actions .play { flex: 1 1 100%; min-height: 48px; font-size: min(1.1rem, 7vmin, 28px); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 p.resign button.link, header nav a { display: inline-block; min-height: 44px; line-height: 44px; padding: 0 8px; }
 @media (max-width: 480px) {
-  main:has(.card.game) { padding: 4px 2px; }
-  .card.game { padding: 0; border: 0; background: none; box-shadow: none; }
-  /* (Text outside the board's side column — the puzzle's heading, turn line and results, the back link — as far in.) */
-  .card.game .side, .card.game > h2, .card.game > p, .card.game > .puzzle-done, main:has(.card.game) > .back { padding: 0 6px; }
+  main:has(.card.game) { padding: 4px 2px env(safe-area-inset-bottom); }
+  .card.game { padding: 0; margin-top: 0; border: 0; background: none; --st: min(0.98rem, 4.9vmin); }
+  /* (Text outside the board's side column — the puzzle's heading and results, the back link — as far in.) */
+  .card.game .side, .card.game > h2, .card.game > .puzzle-done, main:has(.card.game) > .back-bar { padding: 0 6px; }
 }
 .card.game .board-actions { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
-.card.game .board-actions > button { padding-left: 2px; padding-right: 2px; min-height: 44px; }
-.card.game .board-actions .play { grid-column: 1 / -1; }
-.scorebar { display: grid; grid-template-columns: 1fr auto 1fr; gap: 6px; margin: 8px 0 4px; }
-.scorebar > :last-child { text-align: right; }
+.card.game .board-actions > button { padding-left: 2px; padding-right: 2px; min-height: 44px; overflow-wrap: normal; font-size: min(1rem, 4.4vmin, 22px); }
+.card.game .board-actions .play, .card.game .board-actions .wide { grid-column: 1 / -1; }
+.scorebar { display: flex; justify-content: space-between; gap: 6px; margin: 8px 0 4px; font-size: min(1rem, 5.5vmin, 22px); }
+.scorebar .muted { font-size: 0.9em; }
+/* (Her name gives way to her score, never the other way round.) */
+.scorebar > .her { display: flex; justify-content: flex-end; gap: 0.3em; flex: 0 1 auto; min-width: 0; }
 .card.game .status { margin: 10px 0; }
 .card.game p.resign { margin-top: 20px; }
 @media (max-width: 480px) { header { padding: 0 8px; } }
-@media (max-width: 480px) { .card.game .board-actions > button { font-size: 0.9rem; } }
+@media (max-width: 480px) { .card.game .board-actions > button { font-size: min(0.9rem, 5.5vmin); } }
 /* The blank's letter and the exchange open over the rack, never below the fold. */
 .blank-pick, .card.game .exchange { position: fixed; left: 0; right: 0; bottom: 0; z-index: 20; background: var(--card); border-top: 1px solid var(--line);
   padding: 12px 12px calc(12px + env(safe-area-inset-bottom)); box-shadow: 0 -4px 16px rgba(0, 0, 0, 0.25); margin: 0; border-radius: 12px 12px 0 0; }
-@media (max-width: 480px) { .card.game .scorebar { margin-top: 2px; } .card.game .lastmove { margin: 0 0 4px; font-size: 0.92rem; } }
+/* (The rack beside the board: under it, in the buttons' place — not across the whole window.) */
+@media (min-width: 600px) and (min-aspect-ratio: 9/10) {
+  .blank-pick, .card.game .exchange { position: sticky; border: 1px solid var(--line); border-radius: 8px; }
+  .card.game .side:has(.blank-pick, .exchange) .board-actions { display: none; }
+}
+@media (max-width: 480px) { .card.game .scorebar { margin-top: 2px; } .card.game .lastmove { margin: 0 0 4px; } }
 /* Phones: every line of the turn on one line, so the board keeps its height and Play stays on screen. */
-.scorebar > * { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.scorebar > * { flex: none; }
+.scorebar > *, .scorebar > .her > .name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.scorebar .arrow { flex: none; }
+.scorebar .arrow.off { visibility: hidden; }
 @media (max-width: 480px) {
   header { min-height: 36px; margin-bottom: 2px; }
   header h1 { font-size: 1.1rem; margin: 0; }
-  .card.game .lastmove { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; font-size: 0.86rem; line-height: 1.25; }
-  .card.game .status { min-height: 1.4em; margin: 6px 0; font-size: 0.98rem; }
-  .card.game .rack { margin: 6px auto 4px; }
+  .card.game .lastmove { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; font-size: min(0.86rem, 4.8vmin); line-height: 1.25; }
+  .card.game .status { min-height: 1.4em; margin: 6px 0; }
+  /* (Clear of the screen's edges: a sideways drag begun within 30 px of one is Android's Back.) */
+  .card.game .rack { margin: 6px auto 4px; padding: 0 20px; }
 }
 .unseen { font-size: 0.95rem; line-height: 1.6; word-spacing: 0.3em; }
-ol.history { max-height: 240px; overflow: auto; padding-left: 22px; margin: 4px 0; }
+ol.history { max-height: 240px; overflow: auto; padding-left: 2.2em; margin: 4px 0; }
+ol.moves { padding-left: 2.4em; }
 details summary { min-height: 40px; line-height: 40px; cursor: pointer; }
 li.missed { font-weight: 600; }
 /* Letters, values and labels sized to the cell, whatever the board's size (DESIGN §8): the board is a size
@@ -187,27 +212,52 @@ li.missed { font-weight: 600; }
 .board .tile sub { font-size: 1.9cqi; right: 0.3cqi; bottom: 0; }
 .sq .prem { font-size: 2.1cqi; }
 .sq.star .prem { font-size: 3.6cqi; }
-@media (max-width: 480px) { .board .tile sub { font-size: 1.9cqi; } }
 /* Notches and home indicators (viewport-fit=cover). */
 main { padding-left: max(8px, env(safe-area-inset-left)); padding-right: max(8px, env(safe-area-inset-right)); padding-bottom: env(safe-area-inset-bottom); }
 .back { display: inline-block; min-height: 40px; line-height: 40px; text-decoration: none; }
+.back-bar, .back-bar .back { font-size: min(0.9rem, 4.8vmin); }
+.back-bar > span { font-size: min(0.8rem, 4.4vmin); }
 p.skill { font-weight: 600; margin: 4px 0; }
 /* The board's width is set from the room left (Board.tsx fit); the side column keeps a readable width. */
 .card.game .side { max-width: 460px; margin: 0 auto; }
-@media (min-width: 700px) and (min-aspect-ratio: 5/4) {
-  .card.game .board-wrap { display: grid; grid-template-columns: auto minmax(300px, 400px); gap: 20px; align-items: start; justify-content: center; }
-  .card.game .board { margin: 0; }
+@media (min-width: 600px) and (min-aspect-ratio: 9/10) {
+  .card.game .board-wrap { display: grid; grid-template-columns: auto minmax(260px, 400px); gap: 20px; align-items: start; justify-content: center; }
+  .card.game .board-viewport { margin: 0; }
   /* (Its track, not its widest line: a long name's nowrap line is cut with an ellipsis, not pushed past the screen.) */
-  .card.game .side { max-width: none; margin: 0; min-width: 0; }
+  .card.game .side { max-width: none; margin: 0; min-width: 0; container-type: inline-size; }
+  .card.game .board-actions > button { font-size: min(1rem, 4.4vmin, 6cqi, 22px); }
+  .card.game .board-actions > .play { font-size: min(1.1rem, 7vmin, 7.4cqi, 28px); }
+  .card.game .scorebar { font-size: min(1rem, 5.5vmin, 5.9cqi, 22px); }
 }
 .tile.ghost[hidden] { display: none; }
 /* Fixed heights: the rack and Play don't move between turns. */
-.card.game .lastmove { min-height: 2.5em; }
+.card.game .lastmove { min-height: 2.5em; min-height: 2lh; }
+.card.game .clock { margin: 0 0 6px; font-size: min(0.8rem, 4vmin, 16px); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .card.game .status { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-height: 1.4em; }
 p.notice { white-space: pre-wrap; font-size: 0.82rem; color: var(--muted); }
 /* Phones, in a game: the back link is the header (every pixel of height goes to the board). */
 @media (max-width: 480px) { main:has(.card.game) > header { display: none; } .back { min-height: 32px; line-height: 32px; } }
-@media (max-height: 500px) { main:has(.card.game) > header { display: none; } }
+@media (max-height: 500px) {
+  main:has(.card.game) > header { display: none; }
+  main:has(.card.game) { padding-top: 4px; }
+  .card.game { padding: 0; margin-top: 0; border: 0; background: none; }
+  .back { min-height: 28px; line-height: 28px; }
+  .card.game .scorebar { margin-top: 2px; }
+  .card.game .lastmove { margin: 0 0 2px; }
+  .card.game [aria-live] > .lastmove { min-height: 1.4em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .card.game .clock { margin: 0 0 2px; }
+  .card.game .rack { margin: 4px 0; }
+  .card.game .rack .tile, .card.game .rack .slot { max-width: 40px; font-size: min(20px, 6vw, 7cqi); }
+  .card.game .status { margin: 4px 0; }
+}
+/* Narrow side column (foldables, split-screen): wrap clock & refusals instead of truncating, and keep 3 lines for bot moves. */
+@media (min-height: 401px) {
+  @container (width < 400px) {
+    .card.game .status { white-space: normal; min-height: calc(2.8 * var(--st)); }
+    .card.game .clock { white-space: normal; min-height: 2.8em; }
+    .card.game .side > .lastmove { min-height: 3lh; }
+  }
+}
 /* "Copied — paste it into your chat": where the share sheet doesn't exist (desktop Linux, Firefox). */
 .toast { position: fixed; left: 50%; bottom: 16px; transform: translateX(-50%); margin: 0; padding: 8px 14px; border-radius: 6px;
   background: var(--fg); color: var(--bg); z-index: 20; max-width: 90vw; }
@@ -216,25 +266,30 @@ p.notice { white-space: pre-wrap; font-size: 0.82rem; color: var(--muted); }
    double frame and a white fill, letter premiums a single frame; after them focus, the drop target and the typing
    cursor stay visible on every square). */
 html.hc { --bg: #000; --fg: #fff; --muted: #e6e6e6; --card: #000; --line: #fff; --accent: #ffb27a; --on-accent: #000;
-    --tile: #fff; --tile-fg: #000; --tile-blank: #444; --bad: #ff9a94; --warn: #ffd27a; }
+    --tile: #fff; --tile-fg: #000; --tile-blank: #444; --tile-mark: #b4500f; --bad: #ff9a94; --warn: #ffd27a; }
+html.hc button.primary.confirm { background: #fff; color: #000; border-color: #fff; box-shadow: inset 0 0 0 3px #000; }
 html.hc button.primary:disabled { background: #000; color: #bdbdbd; border: 2px dashed #bdbdbd; }
 html.hc .card, html.hc button, html.hc input, html.hc select { border-width: 2px; }
 html.hc .sq { outline: 1px solid #fff; }
 html.hc .sq.l2, html.hc .sq.l3, html.hc .sq.l4, html.hc .sq.w2, html.hc .sq.w3, html.hc .sq.w4 { background: #000; color: #fff; font-weight: 700; outline: 2px solid #fff; outline-offset: -3px; }
 html.hc .sq.w2, html.hc .sq.w3, html.hc .sq.w4 { background: #fff; color: #000; outline-style: double; outline-width: 4px; outline-color: #000; }
-html.hc .tile.arrived { box-shadow: inset 0 0.3em 0 var(--accent); }
+html.hc .tile.arrived { box-shadow: inset 0 0.3em 0 var(--tile-mark); }
+html.hc .tile.sel { outline-offset: 2px; }
 html.hc .muted { color: var(--muted); }
 html.hc .sq:focus-visible, html.hc .sq.drop { outline: 4px solid var(--accent); outline-offset: -4px; }
 html.hc .sq.cur { outline: 3px dashed var(--accent); outline-offset: -3px; }
 /* (On the white word premiums the accent ring would all but vanish: black there, solid or dashed against their double.) */
 html.hc .sq.w2:focus-visible, html.hc .sq.w3:focus-visible, html.hc .sq.w4:focus-visible, html.hc .sq.w2.drop, html.hc .sq.w3.drop,
 html.hc .sq.w4.drop, html.hc .sq.w2.cur, html.hc .sq.w3.cur, html.hc .sq.w4.cur { outline-color: #000; }
+/* Windows' contrast themes drop every fill and shadow, and with them the board's lines, the tiles, the last move's mark and the
+   tiles being placed: board and tiles keep the app's own colours there. */
+@media (forced-colors: active) { .board, .rack, .tile { forced-color-adjust: none; } .board { color: var(--fg); } }
 /* (Classes, not inline styles: the production CSP is style-src 'self'.) */
 input.narrow { width: 5em; }
 video.scan { width: 100%; max-width: 320px; }
 
 /* Long hex (a sealed deal's commitment and secret): copyable, wrapped anywhere. */
-code.wrap { word-break: break-all; user-select: all; }
+code.wrap { word-break: break-all; -webkit-user-select: all; user-select: all; }
 
 /* The two- and three-letter word lists: tappable words with room between them. */
 .twos { display: flex; flex-wrap: wrap; gap: 0.25rem 0.75rem; }
@@ -250,7 +305,21 @@ details.chat > summary { white-space: nowrap; overflow: hidden; text-overflow: e
 .presets button { padding: 6px 10px; font-size: 0.9rem; min-height: 40px; }
 input.chat-input { flex: 1 1 10em; min-width: 0; }
 
-/* A friend game's clock line, under its last move (NetBoard). */
-.clock { margin: 0 0 6px; }
+/* Shown only once it has lasted a second (Home's first read). */
+.late { animation: late 1s step-end; }
+@keyframes late { from { visibility: hidden; } }
 /* The game's status card when there's nothing to say (App.tsx GameView). */
 .status-card:empty { display: none; }
+/* The puzzle's turn line, between board and rack: room for the finger under a tile held over the bottom rows. */
+.card.game .puzzle-line { min-height: 44px; margin: 6px 0; font-size: min(0.9rem, 4.8vmin, 20px); }
+.card.game .dict-note { font-size: min(0.8rem, 3.6vmin); }
+.card.game > h2 { font-size: min(1.1rem, 6vmin); }
+/* In-board zoom reset sits at the right end of the status line, never shrinking the board or covering a corner. */
+.status-line { position: relative; }
+.card.game .status-line.zoomed .status { padding-right: 60px; font-size: min(var(--st), 4.35vmin, 17.5px); line-height: calc(1.4 * var(--st)); }
+.unzoom { --h: 32px; position: absolute; right: 0; top: calc(0.7 * var(--st) - var(--h) / 2); height: var(--h); min-width: 50px; padding: 0 12px; font-size: min(0.9rem, 5.5vmin); }
+@media (max-height: 500px) { .unzoom { --h: min(28px, 10vmin); } }
+@media (max-width: 480px) {
+  .card.game .status-line.zoomed .status { padding-right: 42px; }
+  .unzoom { --h: min(28px, 10vmin); min-width: 40px; padding: 0; }
+}

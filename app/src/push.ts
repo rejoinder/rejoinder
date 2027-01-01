@@ -1,7 +1,7 @@
 // Push decisions are the service worker's alone (DESIGN §5). Each own event is pushed to the recipient's advertised
 // endpoints in order — the next only when one fails — the signed event as is, once, as soon as it is committed (an ack
 // that comes first makes it unneeded). A failed round is retried on a later run (worker wake-ups, pages' nudges), spaced
-// by due()'s backoff — no timer of its own; none while offline (the `online` event's run sends them). To a standalone-iOS
+// by due()'s backoff — no timer of its own; none while a visible page is offline (the `online` event's or sync's run sends them). To a standalone-iOS
 // opponent a try whose answer was lost isn't retried (no push owed any more): iOS doesn't replace same-tag notifications
 // (WebKit 258922), so at most one push per event reaches a web.push.apple.com endpoint; relays cover the rest. (ntfy
 // builds the web-push payloads, not declarative ones: DESIGN §4's `"mutable": true` is the Worker's to set.)
@@ -11,6 +11,7 @@ import { exported } from './keys';
 import { pushOwed, pushedOk, tryOk, workerStored, hooks, type OutEntry, type PushState, type PushTry } from './outbox';
 import { allow, spent } from './caps';
 import { PUSH } from './config';
+import { offline } from './util';
 import type { Game } from './model';
 
 /** One publish over ~3,993 B to any topic deletes the recipient's whole ntfy registration (PROBES.md 2026-10-25): stay
@@ -22,12 +23,13 @@ const RETRY = { offline: 5e3, claim: 60e3, error: 60e3, limited: 300e3 };
 
 const last = (p?: PushState): PushTry | undefined => p?.tries?.[p.tries.length - 1];
 
-/** Whether a round may start now. */
-function due(p: PushState | undefined, t: number): boolean {
+/** Whether a round may start now. `reconnected`: network just returned, so unanswered tries skip backoff. */
+function due(p: PushState | undefined, t: number, reconnected = false): boolean {
   if (pushedOk(p)) return false;
   if (p?.claim && t - p.claim < RETRY.claim) return false;
   const x = last(p);
   if (!x) return true;
+  if (reconnected && x.status === 0) return true;
   // No answer (or none sent: this device's own cap): 5 s, doubling per such try up to 5 min.
   const unanswered = (y: PushTry) => y.status <= 0;
   const zeros = (p?.tries ?? []).slice().reverse().findIndex(y => !unanswered(y));
@@ -37,11 +39,11 @@ function due(p: PushState | undefined, t: number): boolean {
 }
 
 /** Whether a push is owed and may be tried now (the page nudges the worker with {flush} then; not while offline). */
-export const pushDue = (e: OutEntry, t = now()) => pushOwed(e) && due(e.push, t) && globalThis.navigator?.onLine !== false;
+export const pushDue = (e: OutEntry, t = now()) => pushOwed(e) && due(e.push, t) && !offline();
 
 /** Pushes what is owed: every owed event. */
-export async function pushAll(): Promise<void> {
-  if (globalThis.navigator?.onLine === false) return;
+export async function pushAll(reconnected = false): Promise<void> {
+  if (offline()) return;
   // An own event queued before the opponent named endpoints gets them once she has.
   for (const e of await db.all<OutEntry>('outbox')) {
     if (e.push?.skip !== 'no endpoint') continue;
@@ -61,10 +63,10 @@ export async function pushAll(): Promise<void> {
     }
     due.push(e);
   }
-  await Promise.all(due.map(pushOne));
+  await Promise.all(due.map(e => pushOne(e, reconnected)));
 }
 
-async function pushOne(e: OutEntry) {
+async function pushOne(e: OutEntry, reconnected = false) {
   const body = e.ev.length > PUSH_CAP ? 'id:' + e.id : e.ev;
   const ios = !!(await db.get<Game>('games', e.game))?.oppIos;
   // Claimed atomically, so two runs (two tabs' flushes, a sync) never both send.
@@ -73,7 +75,7 @@ async function pushOne(e: OutEntry) {
   const cur = await db.update<OutEntry>('outbox', e.id, c => {
     // (Each attempt from scratch: a lost connection's retry runs this again, maybe after another run claimed it.)
     mine = false;
-    if (!c || !pushOwed(c) || !due(c.push, t)) return undefined;
+    if (!c || !pushOwed(c) || !due(c.push, t, reconnected)) return undefined;
     mine = true;
     return { ...c, push: { ...c.push, claim: t } };
   });
@@ -88,7 +90,7 @@ async function pushOne(e: OutEntry) {
     // (No answer from a standalone iOS install's endpoint: it may have shown — no push owed any more, nor the next
     // endpoint tried. Except a chain event at the Worker, which stores it and pushes an event it holds to no Apple
     // endpoint twice: there it is tried again.)
-    const once = ios && status === 0 && (e.kind === 'note' || body !== e.ev || !(PUSH.worker && u === PUSH.base));
+    const once = ios && status === 0 && globalThis.navigator?.onLine !== false && (e.kind === 'note' || body !== e.ev || !(PUSH.worker && u === PUSH.base));
     await setPush(e.id, p => ({ ...p, tries: [...(p.tries ?? []).slice(-11), { u, at: now(), status }], ...(once ? { skip: 'no answer: an iOS install is pushed once' } : {}) }));
     await db.log({ game: e.game, ev: 'push', kind: e.kind, hash: e.id, to: new URL(u).host, status, ms: Math.round(now() - e.created), why: stored ? 'stored in her mailbox' : undefined });
     if (stored) await workerStored(e.id, new URL(u).host);

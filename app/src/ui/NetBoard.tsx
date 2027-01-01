@@ -1,50 +1,55 @@
 // A networked game's board (DESIGN §8): the referee's view of the game's state — board, my rack, scores, the bag, the
 // moves — with the same placing UI as bot games; the live preview is the referee's (its word list loaded), the move
 // signed by the game's protocol module (games.ts play), refusals said plainly.
-import { createSignal, createResource, createMemo, createEffect, For, Show, onCleanup, ErrorBoundary, type JSX } from 'solid-js';
+import { createSignal, createResource, createMemo, createEffect, on as onDep, For, Show, onCleanup, ErrorBoundary, type JSX } from 'solid-js';
 import * as RF from '../../../crates/referee/js/referee.ts';
-import { Play, Scorebar, type Verdict } from './Board';
+import { Play, Scorebar, turnsLeft, mergeDraft, type Verdict } from './Board';
 import * as db from '../db';
-import { on } from '../bus';
 import { identity } from '../keys';
 import { refFor, viewOf, lexiconBytes } from '../apply';
-import { play, declare, checkGame, dryRun, steerChoice, accWarm, friendLex, luckOf } from '../games';
+import { play, declare, checkGame, dryRun, loadSteering, steerChoice, friendLex, luckOf } from '../games';
 import { withIntent } from '../intent';
+import { live } from './live';
 import { Chat } from './Chat';
 import { call as engine } from '../engine';
 import { Review, replay, ABOUT_EVEN, type ReviewMove } from './Review';
 import { LAYOUT as BUILD_LAYOUT, TILES, labelOf, evenLuck, layoutOf, tilesOf, refusal } from '../rules';
 import { leveled, type Game } from '../model';
+import { hex, sameBytes } from '../util';
 
 /** The referee's Preview statuses (ops.rs) other than a rule's refusal (9 with its rule: rules.ts refusal). */
 const PREVIEW_REFUSAL: Record<number, string> = { 11: 'The word list isn’t loaded yet.' };
+/** (One line on a phone: why and what to do are in the row below the board's buttons.) */
+const OFFLINE_WORDS = 'Word list offline.';
 
-/** `clock`: whose time and how much (GameView's); `delivery`: my last move's delivery line, while it's hers to move. */
-export function NetBoard(props: { id: string; clock?: string; delivery?: JSX.Element }) {
-  const [tick, setTick] = createSignal(0);
-  onCleanup(on(m => { if (m.t === 'changed' && (!m.game || m.game === props.id)) setTick(t => t + 1); }));
-  const [data] = createResource(() => [props.id, tick()] as const, async ([id]) => {
-    const g = await db.get<Game>('games', id);
-    if (!g?.state) return null;
-    return { g, v: await viewOf(g) };
-  });
-  // The word list for the preview and the move (and to check plays applied unchecked).
-  const [words] = createResource(() => data()?.g.lexicon, async h => { await lexiconBytes(h); return true; });
+/** `clock`: whose time and how much (GameView's); `delivery`: my last move's delivery line, while it's hers to move;
+ *  `meanwhile`: what to do about it then — a friend without notifications is sent it as a message —, in Play's place, so
+ *  the board keeps its size, and why under it. */
+export function NetBoard(props: { id: string; clock?: (g: Game) => string; delivery?: JSX.Element; meanwhile?: { label: string; note: string; go: () => void } }) {
+  const data = live(async () => { const g = await db.get<Game>('games', props.id); return g?.state ? { g, v: await viewOf(g) } : null; }, props.id);
+  const v = () => data()?.v;
+  const g = () => data()?.g;
+  // The word list for the preview and the move (and to check plays applied unchecked). Retried on reconnect / visible.
+  const [words, { refetch: refetchWords }] = createResource(() => g()?.lexicon, async h => { await lexiconBytes(h); return true; });
+  const retryWords = () => { if (words.error && document.visibilityState === 'visible') refetchWords(); };
+  const again = setInterval(() => { if (navigator.onLine) retryWords(); }, 10e3);
+  addEventListener('online', retryWords);
+  document.addEventListener('visibilitychange', retryWords);
+  onCleanup(() => { clearInterval(again); removeEventListener('online', retryWords); document.removeEventListener('visibilitychange', retryWords); });
   // Her plays applied unchecked (the worker has no word list) are checked once it is here (DESIGN §4: Check).
   // (Read safely: a list that can't be fetched shows why instead of breaking the board.)
   const wordsOk = () => words.state === 'ready' && !!words();
-  createEffect(() => { if (wordsOk() && (data()?.g.flags ?? 0) & RF.Flag.unchecked) checkGame(props.id).catch(() => {}); });
-  const v = () => data()?.v;
-  const g = () => data()?.g;
-  // The game's own board (its ruleset's), whatever this build plays.
-  const LAYOUT = createMemo(() => v() ? layoutOf(v()!.ruleset) : BUILD_LAYOUT);
-  const tiles = createMemo(() => v() ? tilesOf(v()!.ruleset) : TILES);
+  createEffect(() => { if (wordsOk() && (g()?.flags ?? 0) & RF.Flag.unchecked) checkGame(props.id).catch(() => {}); });
+  // The game's own board & tiles, memoized by stable ruleset bytes so background refetches never reset Play's verdict.
+  const rulesetKey = createMemo(() => { const rs = v()?.ruleset; return rs ? hex(rs) : ''; });
+  const LAYOUT = createMemo(onDep(rulesetKey, () => v() ? layoutOf(v()!.ruleset) : BUILD_LAYOUT));
+  const tiles = createMemo(onDep(rulesetKey, () => v() ? tilesOf(v()!.ruleset) : TILES));
   const me = () => v()?.me ?? 0;
   const over = () => !!v()?.terminal && !v()!.terminal!.provisional;
   const [busy, setBusy] = createSignal('');
   const [err, setErr] = createSignal('');
   const myTurn = () => !!v() && !over() && v()!.toMove === me() && !busy();
-  // Her last move's tiles stay highlighted until I place tiles.
+  // Her last move's tiles stay highlighted (including while drafting).
   const arrived = createMemo(() => {
     const ms = v()?.moves ?? [];
     const last = ms[ms.length - 1];
@@ -58,7 +63,8 @@ export function NetBoard(props: { id: string; clock?: string; delivery?: JSX.Ele
   const verdict = async (squares: [number, number, number][]): Promise<Verdict> => {
     const x = v(), game = g();
     if (!x || !game) throw 'Not a valid placement.';
-    const r = await refFor(game, true).catch(e => { throw String((e as Error)?.message ?? e); });
+    const r = await refFor(game, true).catch(() => { throw OFFLINE_WORDS; });
+    if (words.error) refetchWords();
     try {
       const p = RF.preview(r, x.ruleset, x.board, squares);
       return { encoded: p.move, score: p.score, bonus: p.bonus, words: p.words.map(w => ({ letters: [...w.tiles], score: w.score, valid: w.valid })) };
@@ -94,19 +100,34 @@ export function NetBoard(props: { id: string; clock?: string; delivery?: JSX.Ele
     steerTimer = setTimeout(() => choiceFor(mv).catch(() => {}), 300);
   };
   onCleanup(() => clearTimeout(steerTimer));
+  // Preload the accounting once a draft exists (when visible), so a word drafted on her turn or reopened from storage
+  // isn't confirmed before the module loads.
+  const [drafted, setDrafted] = createSignal(false);
+  createEffect(onDep(createMemo(() => even() && !over() && v()!.bag >= 2 && (drafted() || !!g()?.draft?.length)), d => {
+    if (!d) return;
+    const kick = () => { if (document.visibilityState === 'visible') loadSteering(props.id).catch(() => {}); };
+    kick();
+    document.addEventListener('visibilitychange', kick);
+    onCleanup(() => document.removeEventListener('visibilitychange', kick));
+  }));
   let warmed = '';
-  // The head whose warm-up answered: until then the game's steering history is still being worked out (cold).
-  let warm = '';
-  createEffect(() => {
-    const r = v()?.rack, head = g()?.head ?? '';
-    if (!even() || !myTurn() || !r?.length || v()!.bag < 2 || warmed === head) return;
-    warmed = head;
-    setTimeout(() => choiceFor({ exchange: [r[0]] }).then(() => { warm = head; }, () => {}), 500);
-  });
-  /** The bit for this move (DESIGN §6b): the precomputed one, else computed now — waiting ~2 s from the confirm tap, up
-   *  to ~10 s with "Drawing…" shown while the engine is cold (its tables not loaded, or this game's steering history not
-   *  yet worked out by the turn's warm-up) — drawing plainly (0) past that or on failure, logged with the wait (the
-   *  beta's report shows whether slow devices degrade even luck: `row`, logged once the move is signed here). */
+  // Warm the accounting only in a visible tab (prevents duplicate 75 MB loads across background tabs), keyed on head
+  // so background `changed` broadcasts never reset the 500 ms timer.
+  const warmHead = createMemo(() => even() && myTurn() && v()!.rack.length && v()!.bag >= 2 ? g()!.head : '');
+  createEffect(onDep(warmHead, head => {
+    if (!head || warmed === head) return;
+    const r = v()!.rack[0];
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const kick = () => {
+      if (document.visibilityState !== 'visible' || warmed === head || timer) return;
+      timer = setTimeout(() => { timer = undefined; warmed = head; choiceFor({ exchange: [r] }).catch(() => {}); }, 500);
+    };
+    kick();
+    document.addEventListener('visibilitychange', kick);
+    onCleanup(() => { clearTimeout(timer); document.removeEventListener('visibilitychange', kick); });
+  }));
+  /** The bit for this move (DESIGN §6b): the precomputed one, else computed now — waiting at most 2 s from the confirm
+   *  tap, drawing plainly (0) past that or on failure, logged with the wait. */
   async function choose(m: RF.Move): Promise<{ bit: 0 | 1; row?: Record<string, unknown> }> {
     if (!even()) return { bit: 0 };
     // (No choice to make — a pass draws nothing; a draw of n tiles from fewer than 2n has one block (rules may_choose): its
@@ -124,13 +145,8 @@ export function NetBoard(props: { id: string; clock?: string; delivery?: JSX.Ele
     document.addEventListener('visibilitychange', away);
     addEventListener('pagehide', away);
     away();
-    const within = (ms: number) => Promise.race([c, hidden, new Promise<undefined>(r => setTimeout(r, ms))]);
-    let bit = await within(2000);
-    if (bit === undefined && (!accWarm(g()!, v()!) || warm !== g()!.head)) {
-      setBusy('Drawing…');
-      try { bit = await within(8000); } finally { setBusy(''); }
-      if (bit === undefined) why = 'over 10 s, the engine cold';
-    } else if (bit === undefined) why = 'over 2 s';
+    const bit = await Promise.race([c, hidden, new Promise<undefined>(r => setTimeout(r, 2000))]);
+    if (bit === undefined) why = 'over 2 s';
     document.removeEventListener('visibilitychange', away);
     removeEventListener('pagehide', away);
     const ms = Math.round(performance.now() - t0);
@@ -153,31 +169,50 @@ export function NetBoard(props: { id: string; clock?: string; delivery?: JSX.Ele
         if (ev && row) db.log({ game: props.id, ev: 'steer', hash: ev.id, ...row });
         return ev;
       });
-    } catch (e) { throw say(e); }
+      // (Read before Play lets go of the placed tiles: else they'd flash back to the rack.)
+      await data.refresh();
+    } catch (e) {
+      db.log({ game: props.id, ev: 'move', msg: 'send failed: ' + String((e as Error)?.message ?? e).slice(0, 160) });
+      throw say(e);
+    }
     finally { setSending(false); }
   }
   const act = async (what: number, ask: string) => {
     if (sending() || !confirm(ask)) return;
     setErr(''); setBusy('Sending…'); setSending(true);
-    try { await declare(props.id, what); } catch (e) { setErr(say(e)); } finally { setBusy(''); setSending(false); }
+    // (Over: the result is above the board.)
+    try { await declare(props.id, what); await data.refresh(); if (over()) scrollTo({ top: 0, behavior: 'smooth' }); } catch (e) { setErr(say(e)); } finally { setBusy(''); setSending(false); }
   };
   const flags = () => v()?.flags ?? 0;
   /** A proposal to end now, standing (DESIGN §2): hers to answer, or mine waiting. */
   const proposal = () => over() ? '' : flags() & RF.Flag.endTheirs ? `${g()!.oppName} proposes ending the game now, scores standing.` : flags() & RF.Flag.endMine ? `You proposed ending the game now: waiting for ${g()!.oppName}.` : '';
+  /** The tiles in the bag — once it's empty the turns left, as in a bot game (DESIGN §2: the round it empties in is finished,
+   *  then one more; the starter's turns are the even ones). */
+  const bagLine = () => {
+    const x = v()!;
+    if (x.bag || over()) return `${x.bag} in the bag`;
+    let bag = tiles().counts.reduce((a, b) => a + b, 0) - 14;
+    const at = x.moves.findIndex(m => { const pm = RF.decodeMove(m.move); return (bag -= 'place' in pm ? pm.place.tiles.filter(t => t).length : 0) <= 0; });
+    return turnsLeft(3 - at % 2 - (x.moves.length - 1 - at), !x.rackCounts[1 - x.toMove]);
+  };
   /** Her last move in a line, while it's the newest. */
   const herLast = () => {
     const ms = v()?.moves ?? [], m = ms[ms.length - 1];
     if (!m || m.seat === me()) return '';
     const pm = RF.decodeMove(m.move), who = g()!.oppName;
-    return 'pass' in pm ? `${who} passed.` : 'exchanged' in pm ? `${who} exchanged ${pm.exchanged} tile${pm.exchanged === 1 ? '' : 's'}.` : `${who} played ${m.word} for ${m.score}.`;
+    return 'pass' in pm ? `${who} passed.` : 'exchanged' in pm ? `${who} exchanged ${pm.exchanged} tile${pm.exchanged === 1 ? '' : 's'}.` : `${who} played ${m.word.toUpperCase()} for ${m.score}.`;
   };
+  /** The moves for the list below, each the same object from read to read: a new object makes its row anew, and at every
+   *  re-read (a receipt, a line of chat) that would lose a press, or the focus, on its word. */
+  const moves = createMemo<RF.Played[]>(was => (v()?.moves ?? []).map((m, i) => was[i] && sameBytes(was[i].id, m.id) ? was[i] : m), []);
   /** A move in the list; its word a link to its definition in the game's own list (DESIGN §8). */
   const moveLine = (m: RF.Played) => {
     const pm = RF.decodeMove(m.move);
-    const who = m.seat === me() ? 'You' : g()!.oppName;
-    if ('pass' in pm) return `${who} passed`;
-    if ('exchanged' in pm) return `${who} exchanged ${pm.exchanged}`;
-    return <>{who}: <a href={`#/words/${g()!.lexicon}/${m.word}`}>{m.word}</a> {m.score}</>;
+    const who = () => m.seat === me() ? 'You' : g()!.oppName;
+    if ('pass' in pm) return <>{who()} passed</>;
+    if ('exchanged' in pm) return <>{who()} exchanged {pm.exchanged}</>;
+    const w = m.word.toUpperCase();
+    return <>{who()}: <a href={`#/words/${g()!.lexicon}/${w}`}>{w}</a> {m.score}</>;
   };
   // DESIGN §6b, §10: once the game is over for good, the whole deal (the referee's Deal) — review's static pass of my
   // moves and each side's luck, computed once and kept with the game (a finished game's numbers never change here).
@@ -193,7 +228,7 @@ export function NetBoard(props: { id: string; clock?: string; delivery?: JSX.Ele
     if (!d) return [];
     return replay(d.transcript, LAYOUT().rows, LAYOUT().cols).turns.flatMap((t, k) => (d.starter + k) % 2 !== me() || ms[k]?.seat !== me() ? [] : [{
       board: t.board, rack: t.rack, enc: t.enc, exch: t.enc[0] === 1 ? t.returned : undefined, kind: t.enc[0] >= 2 ? 'place' as const : t.enc[0] === 1 ? 'exchange' as const : 'pass' as const,
-      words: ms[k].word ? [ms[k].word] : [], score: ms[k].score, tiles: t.enc[0] >= 2 ? t.enc.slice(4).filter(c => c).length : 0,
+      words: ms[k].word ? [ms[k].word.toUpperCase()] : [], score: ms[k].score, tiles: t.enc[0] >= 2 ? t.enc.slice(4).filter(c => c).length : 0,
     }]);
   });
   /** DESIGN §2: the tiles left on each rack at the end (from the Deal's transcript; rack code 0 is a blank). */
@@ -236,6 +271,7 @@ export function NetBoard(props: { id: string; clock?: string; delivery?: JSX.Ele
     return x >= ABOUT_EVEN ? (s.head > 0 ? `You played ${x} points above your head start.` : `${name} played ${x} points above the head start.`) : '';
   };
   return (
+    <Show when={!data.error} fallback={<div class="card"><p>Couldn’t set up the board ({String(data.error?.message ?? data.error)}).</p><div class="row gap-top"><button class="primary" disabled={data.loading} onClick={() => data.refresh()}>Try again</button><a class="button" href="#/">Games</a></div></div>}>
     <Show when={v()} fallback={<div class="card">Setting up the board…</div>}>
       {/* DESIGN §6b: the skill credit beside the result, above the board. */}
       <Show when={credit() || leftovers()}><div class="card"><Show when={credit()}><p class="skill">{credit()}</p></Show><Show when={leftovers()}><p class="muted small">{leftovers()}</p></Show></div></Show>
@@ -244,28 +280,31 @@ export function NetBoard(props: { id: string; clock?: string; delivery?: JSX.Ele
           verdict={verdict} play={enc => { const pm = RF.decodeMove(enc); return 'place' in pm ? send({ place: pm.place }) : Promise.reject('Not a valid placement.'); }}
           exchange={tiles => send({ exchange: tiles })} pass={() => send({ pass: true })} pending={ahead} busy={busy()} list={g()?.lexicon}
           order={g()?.order} onOrder={order => db.update<Game>('games', props.id, c => c && { ...c, order })}
-          waiting={`Waiting for ${g()!.oppName}’s move.`}
-          idle={words.error ? 'This game’s word list isn’t on this device yet: connect once and reopen the game.' : words.loading ? 'Loading the word list…' : undefined}
+          draft={g()?.draft} onDraft={(draft, was) => { setDrafted(!!draft?.length); db.update<Game>('games', props.id, c => mergeDraft(c, draft, was)); }}
+          waiting={`Waiting for ${g()!.oppName}’s move.`} waitingPlay={v()!.toMove === me() ? undefined : `${g()!.oppName}’s turn`} meanwhile={props.meanwhile}
+          idle={words.loading ? 'Loading the word list…' : words.error ? OFFLINE_WORDS : undefined}
           // DESIGN §2: after five scoreless turns the player to move may end it, scores standing.
-          actions={<Show when={flags() & RF.Flag.mayEnd}><button disabled={sending()} onClick={() => act(RF.Declare.claimEnd, 'End the game now? The scores stand.')}>End the game</button></Show>}
+          actions={<Show when={flags() & RF.Flag.mayEnd}><button class="wide" disabled={sending()} onClick={() => act(RF.Declare.claimEnd, 'End the game now? The scores stand.')}>End the game</button></Show>}
           top={<>
             <Scorebar me={v()!.scores[me()] + start(me())} opp={v()!.scores[1 - me()] + start(1 - me())} oppName={g()!.oppName}
-              turn={over() ? undefined : v()!.toMove === me() ? 'me' : 'opp'} middle={`${v()!.bag} in the bag`} />
+              turn={over() ? undefined : v()!.toMove === me() ? 'me' : 'opp'} middle={bagLine()} />
             {/* Her last move, said (from a notification, the first thing wanted), else my last move's delivery; then the
                 clock — two lines always (nbsp when empty), so the board doesn't change size between turns. */}
             {/* (The live region a wrapper that's always there: one inserted with its text isn't read out.) */}
-            <div aria-live="polite"><Show when={proposal() || herLast()} fallback={props.delivery ?? <p class="muted small lastmove">{'\u00a0'}</p>}><p class="muted small lastmove">{proposal() || herLast()}</p></Show></div>
-            <p class="muted small clock">{props.clock || '\u00a0'}</p>
+            <div aria-live="polite"><Show when={proposal() || herLast()} fallback={props.delivery ?? <p class="muted small lastmove">{!over() && !v()!.moves.length ? (v()!.toMove === me() ? 'You move first.' : `${g()!.oppName} moves first.`) : '\u00a0'}</p>}><p class="muted small lastmove">{proposal() || herLast()}</p></Show></div>
+            <p class="muted small clock">{props.clock?.(g()!) || '\u00a0'}</p>
           </>}
           bottom={<>
+            <Show when={!myTurn() && props.meanwhile}>{m => <p class="muted small">{m().note}</p>}</Show>
+            <Show when={words.error}><div class="row gap-top"><span class="bad small">Couldn’t load this game’s word list.</span><button disabled={words.loading} onClick={() => refetchWords()}>Try again</button></div></Show>
             <Show when={err()}><p class="bad" role="alert">{err()}</p></Show>
             <Show when={startLine()}><p class="muted small">{startLine()}{over() ? '' : ' (in the scores above)'}.</p></Show>
             <Show when={!over()}>
-              <div class="row gap-top">
+              <Show when={flags() & RF.Flag.endTheirs}><div class="row gap-top"><button disabled={sending()} onClick={() => act(RF.Declare.endNow, `${g()!.oppName} proposes ending the game now with the scores as they stand. Agree?`)}>Agree to end now</button></div></Show>
+              <p class="resign">
+                <Show when={!(flags() & RF.Flag.endMine) && !(flags() & RF.Flag.endTheirs) && v()!.moves.length >= 2}><button class="link muted" disabled={sending()} onClick={() => act(RF.Declare.endNow, `Propose ending the game now with the scores as they stand? It ends if ${g()!.oppName} agrees.`)}>Propose ending now</button>{' · '}</Show>
                 <button class="link" disabled={sending()} onClick={() => act(RF.Declare.resign, 'Resign this game?')}>Resign</button>
-                <Show when={flags() & RF.Flag.endTheirs}><button disabled={sending()} onClick={() => act(RF.Declare.endNow, `${g()!.oppName} proposes ending the game now with the scores as they stand. Agree?`)}>Agree to end now</button></Show>
-                <Show when={!(flags() & RF.Flag.endMine) && !(flags() & RF.Flag.endTheirs) && v()!.moves.length >= 2}><button class="link" disabled={sending()} onClick={() => act(RF.Declare.endNow, `Propose ending the game now with the scores as they stand? It ends if ${g()!.oppName} agrees.`)}>Propose ending now</button></Show>
-              </div>
+              </p>
             </Show>
           </>}
         />
@@ -280,10 +319,11 @@ export function NetBoard(props: { id: string; clock?: string; delivery?: JSX.Ele
       </Show>
       <div class="card">
         <b>Moves</b> <span class="muted">(newest first)</span>
-        <ol class="moves" reversed>
-          <For each={[...v()!.moves].reverse().slice(0, 100)}>{m => <li>{moveLine(m)}</li>}</For>
+        <ol class="moves" reversed start={moves().length}>
+          <For each={[...moves()].reverse().slice(0, 100)}>{m => <li>{moveLine(m)}</li>}</For>
         </ol>
       </div>
+    </Show>
     </Show>
   );
 }

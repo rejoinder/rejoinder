@@ -1,5 +1,5 @@
 {
-  "checked": "2026-10-25",
+  "checked": "2026-12-26",
   "relays": [
     {
       "op": "relay.minibolt.info",
@@ -7,29 +7,29 @@
       "url": "wss://relay.minibolt.info"
     },
     {
-      "op": "relay.ditto.pub",
-      "sw": "ditto-relay",
-      "url": "wss://relay.ditto.pub"
+      "op": "nostr.overmind.lol",
+      "sw": "nostr-rs-relay",
+      "url": "wss://nostr.overmind.lol"
     },
     {
-      "op": "nos.lol",
+      "op": "nostr.sathoarder.com",
       "sw": "strfry",
-      "url": "wss://nostr.mom"
-    },
-    {
-      "op": "relay.primal.net",
-      "sw": "strfry",
-      "url": "wss://relay.primal.net"
-    },
-    {
-      "op": "nostr.oxtr.dev",
-      "sw": "strfry",
-      "url": "wss://nostr.oxtr.dev"
+      "url": "wss://nostr.sathoarder.com"
     },
     {
       "op": "relay.nostr.net",
       "sw": "strfry",
       "url": "wss://relay.nostr.net"
+    },
+    {
+      "op": "purplerelay.com",
+      "sw": "strfry",
+      "url": "wss://purplerelay.com"
+    },
+    {
+      "op": "nostr.data.haus",
+      "sw": "strfry",
+      "url": "wss://nostr.data.haus"
     }
   ]
 }

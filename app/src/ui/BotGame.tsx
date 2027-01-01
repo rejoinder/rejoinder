@@ -1,7 +1,7 @@
 // A game against the bot (DESIGN §14 P0a): the engine in a worker plays the bot's seat and judges every placement
 // live (score, words, validity); the record is saved after every turn.
-import { createSignal, createResource, createMemo, Show, onCleanup } from 'solid-js';
-import { Play, Scorebar, type Verdict } from './Board';
+import { createSignal, createResource, createMemo, on as onDep, Show, onCleanup } from 'solid-js';
+import { Play, Scorebar, turnsLeft, mergeDraft, type Verdict } from './Board';
 import { LAYOUT, parseLayout, labelOf, refusal, evenLuck, shaOf, tilesOf, TILES } from '../rules';
 import { installed } from '../app';
 import * as db from '../db';
@@ -13,8 +13,14 @@ import { call, loadGame, openGame, openError, save, seed as newSeed, newBotGame,
 
 const BOT_NAME = 'Bot';
 
+/** What a game has under way (its opening, my confirmed move, the bot's answer): it goes on when its board is left, and only
+ *  then is the game closed — or opened again on the next board. */
+const under = new Map<string, Promise<unknown>>();
+const settled = async (id: string) => { for (let p; (p = under.get(id)); ) { await p; if (under.get(id) === p) under.delete(id); } };
+
 export function BotGame(props: { id: string; go: (h: string) => void }) {
-  let myLine = '';
+  const move = <T,>(p: Promise<T>) => { under.set(props.id, p.catch(() => {})); return p; };
+  let myLine = '', left = false;
   /** The `updated` of this tab's own last save (its "changed" broadcast isn't another tab's move). */
   let lastSaved = 0;
   const [g, setG] = createSignal<LocalGame>();
@@ -22,29 +28,33 @@ export function BotGame(props: { id: string; go: (h: string) => void }) {
   const [arrived, setArrived] = createSignal<number[]>([]);
   const [busy, setBusy] = createSignal('');
   const [err, setErr] = createSignal('');
+  const [actErr, setActErr] = createSignal('');
   const [lastLine, setLastLine] = createSignal('');
 
-  const [loaded] = createResource(() => props.id, async id => {
-    const lg = await loadGame(id);
+  const [loaded, { refetch: reopen }] = createResource(() => props.id, async id => {
+    await settled(id);
+    const lg = !left && await loadGame(id);
+    if (left) return false;
     if (!lg) throw new Error('This game isn’t on this device.');
     setG(lg);
-    const s = await openGame(lg).catch(async e => {
+    const s = await move(openGame(lg)).catch(async e => {
       // Refused by this version (DESIGN §4: dogfood games may break until the closed beta): kept, but marked so Home
       // lists it last, with a way to remove it.
       if (typeof e === 'number' && !lg.broken) await save({ ...lg, broken: true });
       throw new Error(openError(e));
     });
+    if (left) return false;
     if (lg.broken) { const ok = { ...lg, broken: undefined }; await save(ok); setG(ok); }
     // (The last move's squares before the board shows: a move already made doesn't animate in.)
     if (lg.last) { setLastLine(lineFor(lg.last.seat === lg.me ? 'You' : BOT_NAME, lg.last)); if (lg.last.seat !== lg.me) setArrived(lg.last.tiles); }
     setSt(s);
-    if (!s.over && s.toMove !== lg.me) botMove();
+    if (!s.over && s.toMove !== lg.me) move(botMove());
     return true;
   });
-  onCleanup(() => { call({ op: 'close', id: props.id }).catch(() => {}); });
+  onCleanup(() => { left = true; settled(props.id).then(() => call({ op: 'close', id: props.id })).catch(() => {}); });
   // Another tab or window played this game: reopen from its record (else this one would save over it).
   onCleanup(on(async m => {
-    if (m.t !== 'changed' || m.game !== props.id || busy()) return;
+    if (m.t !== 'changed' || (m.game && m.game !== props.id) || busy()) return;
     const lg = await loadGame(props.id);
     if (!lg || !g() || lg.updated <= g()!.updated || lg.updated === lastSaved) return;
     setG(lg);
@@ -53,10 +63,11 @@ export function BotGame(props: { id: string; go: (h: string) => void }) {
   }));
 
   const me = () => g()?.me ?? 0;
-  // This game's board and komi (a later build may play another).
-  const layout = () => g()?.board ? parseLayout(g()!.board!) : LAYOUT;
-  // (This game's tiles: its ruleset's.)
-  const tiles = createMemo(() => g() ? tilesOf(g()!.ruleset) : TILES);
+  // This game's board and tiles, memoized by stable keys so Shuffle (`setG({ ...g, order })`) never resets Play's verdict.
+  const boardStr = createMemo(() => g()?.board ?? '');
+  const layout = createMemo(onDep(boardStr, b => b ? parseLayout(b) : LAYOUT));
+  const rulesetKey = createMemo(() => { const rs = g()?.ruleset; return rs ? hex(rs) : ''; });
+  const tiles = createMemo(onDep(rulesetKey, () => g() ? tilesOf(g()!.ruleset) : TILES));
   const komi = () => (g()?.komi ?? 0) / 2;
   const start = () => Math.floor(komi());
   /** The rack order I chose, saved with the game (tile codes): only that field (a concurrent save of a move must not be
@@ -66,12 +77,23 @@ export function BotGame(props: { id: string; go: (h: string) => void }) {
     setG({ ...g()!, order });
     db.update<LocalGame>('local', props.id, c => c && { ...c, order });
   };
+  const keepDraft = (draft: [number, number][] | undefined, was: string) => {
+    db.update<LocalGame>('local', props.id, c => mergeDraft(c, draft, was));
+  };
   const myTurn = () => !!st() && !st()!.over && st()!.toMove === me() && !busy();
   /** The engine's verdict on a placement; a refusal by the rules said for the case at hand. */
   const verdict = async (squares: [number, number, number][]): Promise<Verdict> => {
     try { return await call<PreviewOut>({ op: 'preview', id: props.id, squares: squares.flat() }); }
     catch (e) { throw typeof e === 'number' ? refusal(e, squares.length, !st()?.board.some(c => c)) : String(e); }
   };
+
+  /** Saved, or the engine goes back to the game as it was saved: the next try would otherwise land on the wrong side. */
+  async function keep(next: LocalGame) {
+    lastSaved = next.updated;
+    let saved: LocalGame;
+    try { saved = await save(next); } catch (e) { await openGame(g()!).catch(() => {}); throw e; }
+    setG(saved);
+  }
 
   async function after(res: { state: State }, mine: boolean, enc: Uint8Array, score: number, exch: number[] = []) {
     const lg = g()!, s = res.state, before = st()!;
@@ -85,10 +107,10 @@ export function BotGame(props: { id: string; go: (h: string) => void }) {
       end: s.over ? lg.end ?? (s.ended === 4 ? 'cap' : 'out') : undefined };
     // Kept from eviction once a game is finished (Firefox asks the player: only in the installed app there).
     if (s.over && (installed() || !/Firefox\//.test(navigator.userAgent))) navigator.storage?.persist?.().catch(() => {});
-    lastSaved = next.updated; await save(next);
-    setG(next);
+    await keep(next);
+    setArrived(mine ? [] : d.cells);
     // The board first: the words and scores update once the arriving tiles have landed.
-    if (!mine && d.cells.length) { setSt({ ...s, scores: st()!.scores, toMove: st()!.toMove }); await new Promise(r => setTimeout(r, 450 + 120 * d.cells.length)); }
+    if (!mine && !left && d.cells.length) { setSt({ ...s, scores: st()!.scores, toMove: st()!.toMove, over: false, outcome: undefined }); await new Promise(r => setTimeout(r, 450 + 120 * d.cells.length)); }
     setSt(s);
     const line = lineFor(mine ? 'You' : BOT_NAME, last!);
     setLastLine(mine ? line : (myLine ? myLine + ' ' : '') + line);
@@ -97,15 +119,15 @@ export function BotGame(props: { id: string; go: (h: string) => void }) {
 
   /** My move (Play has had the confirming tap); the bot answers once it's saved. */
   async function playMove(enc: Uint8Array, exchanged: number[] = []) {
+    setActErr('');
     const res = await call<{ score: number; state: State }>({ op: 'play', id: props.id, encoded: enc, exchanged })
       .catch(e => { throw typeof e === 'number' ? refusal(e, enc[0] >= 2 ? enc.slice(4).filter(c => c).length : 0, !st()?.board.some(c => c)) : String(e); });
-    setArrived([]);
     await after(res, true, enc, res.score, exchanged);
-    if (!res.state.over) botMove();
+    if (!res.state.over) move(botMove());
   }
 
   async function botMove() {
-    setBusy(`${BOT_NAME} is thinking…`);
+    setErr(''); setBusy(`${BOT_NAME} is thinking…`);
     await new Promise(r => setTimeout(r, 700));
     try {
       // (A sealed game's bot draws its randomness from the sealed seed too: the whole game follows from the deal.)
@@ -114,9 +136,8 @@ export function BotGame(props: { id: string; go: (h: string) => void }) {
       const seed = x.seal ? BigInt('0x' + hex(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(await sealedSeed(x.seal) + ':' + turn)))).slice(0, 16)).toString() : newSeed();
       const res = await call<{ encoded: Uint8Array; exchanged: Uint8Array; score: number; state: State; claimed?: true }>({ op: 'bot', id: props.id, seed });
       if (res.claimed) { await ended(res.state, 'claimed-bot'); return; }
-      setArrived(describe(res.encoded, res.state.board, layout(), tiles()).cells);
       await after(res, false, res.encoded, res.score);
-    } catch (e) { setErr('The bot couldn’t move: ' + String(e)); }
+    } catch (e) { setErr(String((e as Error)?.message ?? e)); }
     finally { setBusy(''); }
   }
 
@@ -124,20 +145,22 @@ export function BotGame(props: { id: string; go: (h: string) => void }) {
   async function ended(s: State, end: NonNullable<LocalGame['end']>) {
     const lg = g()!;
     const next: LocalGame = { ...lg, record: s.record, over: s.over, scores: s.scores, myTurn: false, updated: Date.now(), end };
-    lastSaved = next.updated; await save(next);
-    setG(next); setSt(s);
+    await keep(next);
+    setErr('');
+    setSt(s);
   }
   const claim = async () => {
     if (busy() || !confirm('End the game now? The scores stand.')) return;
-    await ended(await call<State>({ op: 'claim', id: props.id }), 'claimed');
+    setActErr('');
+    try { await ended(await call<State>({ op: 'claim', id: props.id }), 'claimed'); }
+    catch (e) { setActErr(String((e as Error)?.message ?? e)); }
   };
 
   const resign = async () => {
     if (busy() || !confirm('Resign this game?')) return;
-    const s = await call<State>({ op: 'resign', id: props.id, seat: me() });
-    const lg = g()!;
-    const next: LocalGame = { ...lg, record: s.record, over: true, scores: s.scores, myTurn: false, updated: Date.now(), end: 'resigned' };
-    lastSaved = next.updated; await save(next); setG(next); setSt(s);
+    setActErr('');
+    try { await ended(await call<State>({ op: 'resign', id: props.id, seat: me() }), 'resigned'); }
+    catch (e) { setActErr(String((e as Error)?.message ?? e)); }
   };
 
   const result = () => {
@@ -222,27 +245,30 @@ export function BotGame(props: { id: string; go: (h: string) => void }) {
   return (
     <Show when={!loaded.error} fallback={<div class="card"><p>{String(loaded.error?.message ?? loaded.error)}</p>
       <div class="row gap-top">
-        <button class="primary" onClick={async () => { const id = await newBotGame(lastLevel()); location.hash = '#/b/' + id; }}>New game against the bot</button>
+        <Show when={!g()?.broken}><button class="primary" disabled={loaded.loading} onClick={() => reopen()}>Try again</button></Show>
+        <button classList={{ primary: !!g()?.broken }} onClick={async () => { const id = await newBotGame(lastLevel()); location.hash = '#/b/' + id; }}>New game against the bot</button>
         <button onClick={async () => { if (confirm('Remove this game from this device?')) { await db.del('local', props.id); send({ t: 'changed' }); location.hash = '#/'; } }}>Remove this game</button>
       </div></div>}>
       <Show when={st()} fallback={<div class="card">Setting up the board (the first time takes a few seconds)…</div>}>
-        <a class="back muted" href="#/">‹ Games</a><span class="muted small"> · vs the bot · {botOf(g()!).name}</span>
+        <div class="back-bar"><a class="back muted" href="#/">‹ Games</a><span class="muted small"> · vs the bot · {botOf(g()!).name}</span></div>
         <div class="card game">
           <Play layout={layout()} tiles={tiles()} board={st()!.board} rack={st()!.racks[me()]} arrived={arrived()} myTurn={myTurn()} over={st()!.over} bag={st()!.bag}
-            verdict={verdict} play={enc => playMove(enc)} exchange={tiles => playMove(Uint8Array.from([1, tiles.length]), tiles)} pass={() => playMove(Uint8Array.from([0]))}
-            order={g()?.order} onOrder={keepOrder} busy={busy()} list={g()?.lex?.graph && shaOf(g()!.lex!.graph)}
+            verdict={verdict} play={enc => move(playMove(enc))} exchange={tiles => move(playMove(Uint8Array.from([1, tiles.length]), tiles))} pass={() => move(playMove(Uint8Array.from([0])))}
+            order={g()?.order} onOrder={keepOrder} draft={g()?.draft} onDraft={keepDraft} waitingPlay={st()!.toMove === me() ? undefined : `${BOT_NAME}’s turn`} busy={busy()} list={g()?.lex?.graph && shaOf(g()!.lex!.graph)}
             // DESIGN §2: after five scoreless turns the player to move may end it, scores standing.
-            actions={<Show when={st()!.mayClaimEnd}><button onClick={claim}>End the game</button></Show>}
+            actions={<Show when={st()!.mayClaimEnd}><button class="wide" onClick={claim}>End the game</button></Show>}
             top={<>
               <Scorebar me={st()!.scores[me()] + (me() === 1 ? start() : 0)} opp={st()!.scores[1 - me()] + (me() === 0 ? start() : 0)} oppName={BOT_NAME}
                 turn={st()!.over ? undefined : st()!.toMove === me() ? 'me' : 'opp'}
-                middle={`${st()!.bag} in the bag${st()!.finalTurns !== undefined ? ` · ${st()!.finalTurns} turn${st()!.finalTurns === 1 ? '' : 's'} left` : ''}`} />
+                middle={!st()!.over && st()!.finalTurns ? turnsLeft(st()!.finalTurns!, !st()!.racks[1 - st()!.toMove].length) : `${st()!.bag} in the bag`} />
+              {/* (The bot stuck — its tables didn't load: said here, on screen whatever the phone, the reason last.) */}
+              <Show when={!err()} fallback={<p class="bad lastmove" role="alert">The bot couldn’t move. <button class="link" onClick={() => move(botMove())}>Try again</button> <span class="muted">({err()})</span></p>}>
               <Show when={lastLine()} fallback={<p class="muted lastmove">{me() === 1 ? `The bot moves first${start() ? `; you start with ${start()} points` : ''}.` : `You move first${start() ? `; the bot starts with ${start()} points` : ''}.`}</p>}>
                 <p class="muted lastmove" aria-live="polite">{lastLine()}</p>
               </Show>
+              </Show>
             </>}
             bottom={<>
-              <Show when={err()}><p class="bad" role="alert">{err()}</p></Show>
               <Show when={st()!.over}>
                 <p class="big">{result()}</p>
                 <Show when={adjusted()}><p class="skill">{adjusted()}</p></Show>
@@ -261,13 +287,14 @@ export function BotGame(props: { id: string; go: (h: string) => void }) {
                 <Review moves={myMoves()} layout={layout()} tiles={tiles()} opp={BOT_NAME} margin={g()?.end === 'resigned' || uncredited() || !leveled(st()!.scores) ? undefined : margins()?.adj}
                   luck={luck()?.draw ? { me: luckOf(luck()!, me()), opp: luckOf(luck()!, 1 - me()) } : null}
                   review={h => call({ op: 'review', id: props.id, board: Uint8Array.from(h.board), rack: Uint8Array.from(h.rack), encoded: Uint8Array.from(h.enc), exchanged: h.exch ? Uint8Array.from(h.exch) : undefined })} />
-                <div class="row"><button class="primary" disabled={!!busy()} onClick={async () => { setBusy('Setting up…'); try { props.go('#/b/' + await newBotGame(botOf(g()!).level, 1 - me(), evenLuck(g()!.ruleset ?? new Uint8Array()))); } finally { setBusy(''); } }}>Play again</button></div>
+                <div class="row gap-top"><button class="primary" disabled={!!busy()} onClick={async () => { setBusy('Setting up…'); try { props.go('#/b/' + await newBotGame(botOf(g()!).level, 1 - me(), evenLuck(g()!.ruleset ?? new Uint8Array()))); } finally { setBusy(''); } }}>Play again</button></div>
               </Show>
               <Show when={!st()!.over && g()?.seal}><p class="muted small seal">This game’s deal is sealed: you can check every draw when it ends.</p></Show>
+              <Show when={actErr()}><p class="bad" role="alert">{actErr()}</p></Show>
               <Show when={!st()!.over}><p class="resign"><button class="link" disabled={!!busy()} onClick={resign}>Resign this game</button></p></Show>
               <Show when={g()?.history?.length}>
                 <details><summary>Moves</summary>
-                  <ol class="history">{[...(g()!.history ?? [])].reverse().slice(0, 60).map(h => <li>{h.seat === me() ? 'You' : BOT_NAME}: {h.kind === 'pass' ? 'passed' : h.kind === 'exchange' ? 'exchanged' : <>{h.words.map((w, i) => <>{i ? ', ' : ''}<a href={`#/words/${shaOf(g()!.lex?.graph ?? '')}/${w}`}>{w}</a></>)} {h.score}</>}</li>)}</ol>
+                  <ol class="history" reversed start={g()!.history!.length}>{[...(g()!.history ?? [])].reverse().slice(0, 60).map(h => <li>{h.seat === me() ? 'You' : BOT_NAME}: {h.kind === 'pass' ? 'passed' : h.kind === 'exchange' ? 'exchanged' : <>{h.words.map((w, i) => <>{i ? ', ' : ''}<a href={`#/words/${shaOf(g()!.lex?.graph ?? '')}/${w}`}>{w}</a></>)} {h.score}</>}</li>)}</ol>
                 </details>
               </Show>
               <p class="muted small legend">2L / 3L: the letter counts double / triple · 2W / 3W: the word counts double / triple</p>

@@ -5,7 +5,7 @@
   "license": "AGPL-3.0-or-later",
   "dependencies": {
     "@fontsource/atkinson-hyperlegible-next": "5.3.0",
-    "qrcode-generator": "1.4.4",
+    "qrcode-generator": "2.0.4",
     "solid-js": "1.9.17"
   },
   "devDependencies": {

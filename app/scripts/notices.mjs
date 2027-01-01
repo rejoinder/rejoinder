@@ -54,7 +54,7 @@ const lex = JSON.parse(readFileSync(join(root, 'data/lexicon/open-v0.manifest.js
 parts.push(typeof lex.attribution === 'string' ? lex.attribution : lex.attribution.text, '', readFileSync(join(root, 'data/lexicon/NOTICES.txt'), 'utf8').trim(), '');
 parts.push(`The bots’ familiarity tiers (${lex.id}.tiers.bin.gz) are derived from ${lex.familiar.artifact.file} and so licensed CC BY-SA 4.0 (https://creativecommons.org/licenses/by-sa/4.0/).`, '');
 parts.push('The recovery phrase uses the EFF large Diceware word list (https://www.eff.org/dice), CC BY 3.0 US, Electronic Frontier Foundation.', '');
-parts.push('== Fonts ==', '', '-- Atkinson Hyperlegible Next (self-hosted from @fontsource/atkinson-hyperlegible-next)', '', readFileSync(join(root, 'app/licenses/atkinson-hyperlegible-next-OFL.txt'), 'utf8').trim(), '');
+parts.push('== Fonts ==', '', '-- Atkinson Hyperlegible Next (self-hosted from @fontsource/atkinson-hyperlegible-next)', '', readFileSync(join(root, 'app/node_modules/@fontsource/atkinson-hyperlegible-next/LICENSE'), 'utf8').trim(), '');
 parts.push('== npm packages bundled into the app ==', '');
 for (const name of ['solid-js', 'qrcode-generator']) {
   const dir = join(root, 'app/node_modules', name);
@@ -64,7 +64,7 @@ for (const name of ['solid-js', 'qrcode-generator']) {
   for (const f of files) parts.push('', readFileSync(join(dir, f), 'utf8').trim());
   // (qrcode-generator ships no licence file: its source's header — copyright, "MIT", the QR Code trademark line — and
   // the MIT permission notice it refers to.)
-  if (!files.length && existsSync(join(dir, 'qrcode.js'))) parts.push('', readFileSync(join(dir, 'qrcode.js'), 'utf8').split('\n').slice(0, 14).join('\n'), '', MIT);
+  if (!files.length) parts.push('', readFileSync(join(dir, 'dist/qrcode.js'), 'utf8').split('\n').slice(0, 16).join('\n'), '', MIT);
   parts.push('');
 }
 writeFileSync(out, parts.join('\n') + '\n');

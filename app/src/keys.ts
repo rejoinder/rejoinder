@@ -49,12 +49,16 @@ export async function restore(seed: Uint8Array, sk: string, prev?: Uint8Array | 
   // (A restored identity may have accepted invites elsewhere: games.ts accept looks for its own Accepts.)
   // `wipe`: stores emptied and kv keys deleted in the same transaction (switching back: a read still running can't
   // slip a game in between).
+  // (`prevOut`: the player left can be on another device — kept for switching back.)
+  const out = await exported();
   await db.txn(['kv', ...(wipe?.stores ?? [])], async tx => {
     for (const st of wipe?.stores ?? []) for (const k of await tx.keys(st)) tx.del(st, k);
     if (wipe) for (const k of await tx.keys('kv')) if (typeof k === 'string' && wipe.kv.test(k)) tx.del('kv', k);
-    // (The corrected clock, as own events' times are: "nothing played since" compares them. Not on switching back: the
-    // player returned to may never have been anywhere else.)
-    if (!wipe) tx.put('kv', now(), 'restored'); else tx.del('kv', 'restored');
+    // (The corrected clock, as own events' times are: "nothing played since" compares them. On switching back only for a
+    // player that can be on another device — or a switch the builds before 2026-12-28 made, which didn't say: the one
+    // returned to may never have been anywhere else.)
+    if (!wipe || await tx.get('kv', 'prevOut') !== false) tx.put('kv', now(), 'restored'); else tx.del('kv', 'restored');
+    if (!wipe) tx.put('kv', out, 'prevOut'); else tx.del('kv', 'prevOut');
     tx.put('kv', hex(seed), 'seed');
     tx.put('kv', sk, 'identity');
     if (prev) tx.put('kv', hex(prev), 'prevSeed'); else if (prev === null) tx.del('kv', 'prevSeed');
@@ -69,8 +73,12 @@ export async function restore(seed: Uint8Array, sk: string, prev?: Uint8Array | 
   broadcast({ t: 'identity' });
 }
 
+const onReset: (() => void)[] = [];
+/** Runs when this device's identity changes (restore, switch back, worker's identity message). */
+export const onIdentityReset = (fn: () => void) => { onReset.push(fn); };
+
 /** Forgets everything derived from the identity (it changed). */
-export function resetIdentity() { idp = null; idPk = null; }
+export function resetIdentity() { idp = null; idPk = null; for (const f of onReset) f(); }
 
 let idPk: string | null = null;
 export async function identityPk(): Promise<string> {

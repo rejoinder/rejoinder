@@ -1,70 +1,77 @@
-import { createSignal, createResource, createEffect, onCleanup, lazy, For, Show, Switch, Match, type JSX } from 'solid-js';
+import { createSignal, createResource, createEffect, createMemo, onCleanup, untrack, ErrorBoundary, For, Show, Switch, Match, type Component, type ComponentProps, type JSX } from 'solid-js';
 import * as db from '../db';
-import { hex, unhex } from '../util';
-import { on, send } from '../bus';
+import { hex, unhex, sleep } from '../util';
+import { send } from '../bus';
 import { now, clockOffset } from '../clock';
 import { PUSH, PACES, TC, QUIET_HOURS, NETWORK, BUILD, BUILD_RELAYS, OFFICIAL_HOST, IN_APP, noPushHere, type Tc } from '../config';
-import { createOffer, accept, declare, giveTime, suggestHeadStart, headToHead, sendRematch, parseInvite, fetchShort, shorten, inviteLink, shareLink, ownInvite, ownTables, type Invite } from '../games';
+import { createOffer, accept, declare, giveTime, suggestHeadStart, headToHead, sendRematch, parseInvite, fetchShort, shorten, inviteLink, shareLink, ownInvite, ownTables, findGameByInvite, type Invite } from '../games';
 import { askNotifications, canInstall, installed, install, onInstallChange, pool, iosBrowser, updated, onUpdate, IOS } from '../app';
 import { tryOk, type OutEntry } from '../outbox';
-import { underWay, registerNow } from '../register';
+import { underWay, registerNow, WORKER_FORGOT } from '../register';
 import type { RegState } from '../register';
 import { words, parsePhrase, phraseOf, derive, storedSeed, ATTRIBUTION } from '../phrase';
 import { restore, identityPk, exported, noSubscription } from '../keys';
-import { indexSync, preview, forgetRecords, isForgotten, cancelOffer } from '../selfindex';
+import { indexSync, preview, forgetRecords, isForgotten, cancelOffer, writePass } from '../selfindex';
 import { savePasskey, seedFromPasskey, seedFromAutofill, passkeyState } from '../passkey';
-import { twinsOf, settleOffer, viewOf, nextGame, type StoredEvent } from '../apply';
-import { cleanName, outcome, seat, DEFAULT_NAME, NAME_MAX, type Game, type Offer, type Path } from '../model';
+import { twinsOf, settleOffer, viewOf, nextGame, knownNick, type StoredEvent } from '../apply';
+import { closeNotifications } from '../intent';
+import { cleanName, outcome, over, seat, DEFAULT_NAME, NAME_MAX, type Game, type Offer, type Path } from '../model';
 import { LEXICON } from '../rules';
 import { sealReport } from '../referee';
 import * as RF from '../../../crates/referee/js/referee.ts';
+import { live } from './live';
 import { NetBoard } from './NetBoard';
-import { BotGame } from './BotGame';
-// About carries the licence texts and the lexicon manifest: loaded only when opened (off the invitee's path).
-const About = lazy(() => import('./About').then(m => ({ default: m.About })));
-const Words = lazy(() => import('./Words').then(m => ({ default: m.Words })));
-// (The QR library only on the screens that draw one: off the invitee's path.)
-const Qr = lazy(() => import('./Qr').then(m => ({ default: m.Qr })));
-const Puzzle = lazy(() => import('./Puzzle'));
 import { allGames, newBotGame, warm, nextSeal, BOTS, botOf, lastLevel, type LocalGame, type Level } from '../engine';
 import { today, packFor, puzzleId, progress, percent } from '../puzzle';
 import { chatOf, unread, muteKey } from '../chat';
 import { readMailbox } from '../sync';
 
+// Loaded on demand so an invited friend's first visit stays under the 300 KB budget (precache-later caches them for offline).
+const onDemand = <T extends Component<any>>(load: () => Promise<{ default: T }>, inline = false) => {
+  let got: T | undefined;
+  return (p: ComponentProps<T>): JSX.Element => {
+    if (got) return untrack(() => got!(p));
+    const [m] = createResource(() => load().then(x => (got = x.default)).catch(e => { db.log({ ev: 'error', msg: 'view: ' + String(e?.message ?? e).slice(0, 200) }); throw e; }));
+    // (A reload is the way out: Chrome before 156 never asks again, in the same document, for a file whose import() failed —
+    // Chromium 156+, Firefox 157 and WebKit 27.2 do (2026-12-31) —, and one that stalls never fails: offered after 20 s, the
+    // file still welcome.)
+    const [slow, setSlow] = createSignal(false);
+    const timer = setTimeout(() => setSlow(true), 20_000);
+    onCleanup(() => clearTimeout(timer));
+    const out = () => <p class="muted small">{m.error ? 'Couldn’t load this view.' : 'This is taking long: the connection may be slow.'} <button class="link" onClick={() => location.reload()}>Reload</button></p>;
+    return (
+      <Show when={m.error ? undefined : m()} fallback={
+        <Show when={m.error || slow()} fallback={inline ? <p class="muted small late">Loading…</p> : <div class="card late">Loading…</div>}>{inline ? out() : <div class="card">{out()}</div>}</Show>
+      }>{x => untrack(() => x()(p))}</Show>
+    );
+  };
+};
+const BotGame = onDemand(() => import('./BotGame').then(m => ({ default: m.BotGame })));
+const Qr = onDemand(() => import('./Qr').then(m => ({ default: m.Qr })), true);
+const About = onDemand(() => import('./About').then(m => ({ default: m.About })));
+const Words = onDemand(() => import('./Words').then(m => ({ default: m.Words })));
+const Puzzle = onDemand(() => import('./Puzzle'));
+
 /** Where to allow notifications again, for this kind of browser. */
 const BLOCKED = (() => {
   const ua = navigator.userAgent;
-  if (IOS) return 'They are blocked. To allow them: iPhone Settings › Notifications › Rejoinder › Allow Notifications.';
+  if (IOS) return 'They are blocked. To allow them: iPhone or iPad Settings › Notifications › Rejoinder › Allow Notifications.';
   if (/Firefox\//.test(ua)) return 'They are blocked for this site. To allow them: the icon left of the address › Permissions › Notifications.';
+  // (An installed app has no address bar.)
+  if (installed()) return /Android/.test(ua) ? 'They are blocked. To allow them: hold Rejoinder’s icon on your Home screen › App info › Notifications.' : 'They are blocked. To allow them: ⋮ at the top of this window › App info › Notifications.';
   if (/Android/.test(ua)) return 'They are blocked for this site. To allow them: tap the icon left of the address (or ⋮ › Settings › Site settings), then Notifications › Allow.';
   return 'They are blocked for this site. To allow them: click the icon left of the address, then allow Notifications.';
 })();
-/** iOS Safari has no notifications until the app is installed (DESIGN §7b). */
-const NO_API = 'To get notifications on this phone, install the app: Share › Add to Home Screen, then open it from there.';
+/** Browsers without the Notification API: iOS Safari needs Home Screen install (DESIGN §7b); others simply lack it. */
+const NO_API = IOS
+  ? 'On an iPhone or iPad they need Rejoinder on your Home Screen, which starts empty there. First write down your recovery phrase (Settings), then Share › Add to Home Screen, open it from there and enter the six words in its Settings: your games with friends come along.'
+  : 'This browser can’t show notifications: moves reach you when you open the app.';
 const blockedText = () => 'Notification' in window ? BLOCKED : NO_API;
 
 const [hash, setHash] = createSignal(location.hash);
-addEventListener('hashchange', () => setHash(location.hash));
+// (A screen opens at its top: the browser would keep the last one's scroll.)
+addEventListener('hashchange', () => { setHash(location.hash); scrollTo(0, 0); });
 const go = (h: string) => { location.hash = h; };
-
-/** A resource re-read whenever any context says IndexedDB changed. */
-function live<T>(fetcher: () => Promise<T>) {
-  const [r, { refetch }] = createResource(fetcher);
-  // (Coalesced: a catch-up says "changed" once per event applied — a re-read 150 ms after the last, at most 500 ms
-  // into a long burst, so progress shows.)
-  let soon: ReturnType<typeof setTimeout> | undefined, first = 0;
-  const off = on(m => {
-    if (m.t !== 'changed') return;
-    clearTimeout(soon);
-    const t = Date.now();
-    first ||= t;
-    soon = setTimeout(() => { first = 0; refetch(); }, Math.max(0, Math.min(150, first + 500 - t)));
-  });
-  // BroadcastChannel says what changed; the slow poll only catches a missed message.
-  const t = setInterval(refetch, 30000);
-  onCleanup(() => { off(); clearInterval(t); clearTimeout(soon); });
-  return r;
-}
 
 // Countdowns tick once a second, and only while the page is visible (DESIGN §8: no background CPU).
 const [tick, setTick] = createSignal(0);
@@ -72,12 +79,14 @@ setInterval(() => { if (document.visibilityState === 'visible') setTick(x => x +
 
 const ago = (t?: number) => {
   if (!t) return '—';
-  const s = Math.round((now() - t) / 1000);
+  const s = Math.max(0, Math.round((now() - t) / 1000));
   return s < 60 ? `${s}s ago` : s < 3600 ? `${Math.round(s / 60)} min ago` : s < 172800 ? `${Math.round(s / 3600)} h ago` : `${Math.round(s / 86400)} days ago`;
 };
 /** Delays for players: "instantly" under a second (clocks differ by about that much). */
 const delay = (n?: number) => n === undefined ? '' : n < 1000 ? 'instantly' : 'after ' + ms(n);
 const ms = (n?: number) => n === undefined ? '—' : n < 0 ? '0 ms' : n < 1000 ? `${Math.round(n)} ms` : n < 120e3 ? `${(n / 1000).toFixed(1)} s` : n < 7200e3 ? `${Math.round(n / 60e3)} min` : `${Math.round(n / 3600e3)} h`;
+/** An invite by whom it's for, as I named them (or the friend whose finished game it came from), else `none`. */
+const inviteFor = (name: string | undefined, none: string) => name ? `Invite for ${name}` : none;
 /** A pace in words ("3 days", "1 hour"). */
 const paceText = (ms: number) => { const h = Math.round(ms / 3600e3); return h >= 48 || h % 24 === 0 && h >= 24 ? `${Math.round(h / 24)} day${Math.round(h / 24) === 1 ? '' : 's'}` : h >= 1 ? `${h} hour${h === 1 ? '' : 's'}` : `${Math.round(ms / 60e3)} minutes`; };
 
@@ -94,34 +103,55 @@ const perm = () => { tick(); return 'Notification' in window ? Notification.perm
 /** Whether this device holds no games and no invites of its own still taking Accepts (a week past expiry, as sync.ts
  *  listens): only then may it switch players (DESIGN §7b). */
 const holdsNothing = async () => !(await db.count('games')) && !(await db.all<Offer>('offers')).some(o => o.expires + 7 * 864e5 > now());
+/** A player just brought to this device: the name it last played under, for the name fields here (none typed yet). */
+const bringName = async () => {
+  const last = (await db.all<Game>('games')).filter(g => g.kind === 'friend' && g.myName !== DEFAULT_NAME).sort((a, b) => b.created - a.created)[0];
+  if (last && !localStorage.getItem('name')) localStorage.setItem('name', last.myName);
+};
+
+const stuck = (e: unknown, reset: () => void) => {
+  reportError(e);
+  const again = () => { removeEventListener('hashchange', again); reset(); };
+  addEventListener('hashchange', again, { once: true });
+  return <div class="card"><p>Something went wrong on this screen.</p><div class="row gap-top"><button class="primary" onClick={again}>Try again</button><a class="button" href="#/">Games</a><a class="button" href="#/debug">Report a problem</a></div></div>;
+};
 
 export function App(): JSX.Element {
+  const [unsaved, setUnsaved] = createSignal(false);
+  db.onStorage(setUnsaved);
   return (
     <main>
       <header>
         <h1><a class="plain" href="#/">Rejoinder</a></h1>
-        <nav><a href="#/settings" classList={{ here: hash() === '#/settings' }}>Settings</a></nav>
+        <nav><a href="#/settings" classList={{ here: hash().startsWith('#/settings') }}>Settings</a></nav>
       </header>
-      <Show when={NETWORK && !hash().startsWith('#/g/') && !hash().startsWith('#/b/')}><NotifBanner /></Show>
+      <Show when={unsaved()}><div class="card banner" role="alert"><b class="warn">Nothing can be saved on this device just now.</b> <span class="muted">Until it can, no move gets through, yours or your friends’. Free up some space; if there is plenty, close Rejoinder and open it again.</span></div></Show>
+      {/* (Not on a board's screen: it gets the room.) */}
+      <Show when={NETWORK && !hash().startsWith('#/g/') && !hash().startsWith('#/b/') && hash() !== '#/puzzle'}><NotifBanner /></Show>
       <Show when={toast()}><p class="toast" role="status">{toast()}</p></Show>
-      <Switch fallback={<Home />}>
-        <Match when={NETWORK && hash().startsWith('#j=') && hash().slice(3)} keyed>{s => <JoinLink s={s} />}</Match>
-        <Match when={hash().startsWith('#/g/') && hash().slice(4)} keyed>{id => <GameView id={id} />}</Match>
-        <Match when={hash().startsWith('#/o/') && hash().slice(4)} keyed>{id => <OfferView id={id} />}</Match>
-        <Match when={hash() === '#/debug'}><Debug /></Match>
-        <Match when={hash().startsWith('#/b/') && hash().slice(4)} keyed>{id => <BotGame id={id} go={go} />}</Match>
-        <Match when={hash() === '#/settings'}><Settings /></Match>
-        <Match when={hash() === '#/crossplay'}><Crossplay /></Match>
-        <Match when={hash() === '#/about'}><About /></Match>
-        <Match when={hash() === '#/privacy'}><Privacy /></Match>
-        <Match when={hash() === '#/words'}><Words /></Match>
-        <Match when={hash() === '#/puzzle'}><Puzzle share={share} /></Match>
-        <Match when={hash().startsWith('#/words/') && hash().slice(8)} keyed>{h => <Words hash={h.split('/')[0]} word={h.split('/')[1]} />}</Match>
-        <Match when={NETWORK && hash().startsWith('#/shared/') && hash().slice(9)} keyed>{why => <SharedElsewhere why={why} />}</Match>
-      </Switch>
+      <ErrorBoundary fallback={stuck}>
+        <Switch fallback={<Home />}>
+          <Match when={NETWORK && hash().startsWith('#j=') && hash().slice(3)} keyed>{s => <JoinLink s={s} />}</Match>
+          <Match when={hash().startsWith('#/g/') && hash().slice(4)} keyed>{id => <GameView id={id} />}</Match>
+          <Match when={hash().startsWith('#/o/') && hash().slice(4)} keyed>{id => <OfferView id={id} />}</Match>
+          <Match when={hash() === '#/debug'}><Debug /></Match>
+          <Match when={hash().startsWith('#/b/') && hash().slice(4)} keyed>{id => <BotGame id={id} go={go} />}</Match>
+          <Match when={hash().startsWith('#/settings')}><Settings /></Match>
+          <Match when={hash() === '#/crossplay'}><Crossplay /></Match>
+          <Match when={hash() === '#/about'}><About /></Match>
+          <Match when={hash() === '#/privacy'}><Privacy /></Match>
+          <Match when={hash() === '#/words'}><Words /></Match>
+          <Match when={hash() === '#/puzzle'}><Puzzle share={share} /></Match>
+          <Match when={hash().startsWith('#/words/') && hash().slice(8)} keyed>{h => <Words hash={h.split('/')[0]} word={h.split('/')[1]} />}</Match>
+          <Match when={NETWORK && hash().startsWith('#/shared/') && hash().slice(9)} keyed>{why => <SharedElsewhere why={why} />}</Match>
+        </Switch>
+      </ErrorBoundary>
     </main>
   );
 }
+
+/** Whether a push subscription is being made or registered now (register.ts: a fresh profile's first takes ~25 s). */
+const registering = async () => ((await navigator.locks?.query())?.held ?? []).some(l => l.name === 'subscribe' || l.name === 'register');
 
 /** "Set up notifications again" (the banner's, Debug's "Re-register"): registered afresh in the service worker where one
  *  controls this page and notifications are allowed — it outlives the page for a slow subscription (register.ts) — else
@@ -138,45 +168,65 @@ async function setUpAgain() {
  *  ("notifications may be off", DESIGN §5). */
 function NotifBanner() {
   const state = live(async () => {
-    // (Nothing under way, nothing to be told of — and after Forget me nothing registered: no "set up again" to offer.)
-    if (!(await underWay())) return null;
-    if (noPushHere(navigator.userAgent)) return 'firefox';
-    if (perm() !== 'granted') return perm() === 'default' ? 'ask' : 'denied';
-    // (A subscription made, which the Worker refused: it doesn't send to this browser's push service.)
-    if (await noSubscription()) return (await db.kv.get<RegState>('reg'))?.endpoint ? 'pushhost' : 'nosub';
-    // (Not while a subscription is being made or registered: a fresh profile's first takes ~25 s.)
-    if (!(await db.kv.get<RegState>('reg'))?.ok && !((await navigator.locks?.query())?.held ?? []).some(l => l.name === 'subscribe' || l.name === 'register')) return 'reg';
-    const week = Date.now() - 7 * 864e5, reset = (await db.kv.get<number>('notifReset')) ?? 0;
-    // Her moves that first came by a catch-up more than 15 min after she signed them, since the newest of her moves a push
-    // brought (by itself, ntfy's cache or the worker's catch-up it woke: notifications working again clear it) and since
-    // they were set up again here — the log's arrivals. (The newest 2,000 rows: the whole log, up to 20,000, was read on
-    // every change.)
-    const rows = (await db.latest<{ t: number; ev: string; kind?: number; mine?: boolean; path?: Path; dl?: number; hash?: string; result?: string }>('log', 2000)).filter(r => r.ev === 'arrival' && !r.mine && r.kind === RF.Type.turn && r.t > week);
-    const byPush = Math.max(0, ...rows.filter(r => r.path === 'push' || r.path === 'cache' || r.path === 'bg').map(r => r.t));
-    const late = rows.filter(r => r.t > Math.max(byPush, reset) && r.result === 'applied' && r.path === 'catchup' && (r.dl ?? 0) > 15 * 60e3);
-    // Two such moves at least (one late publish from her offline outbox looks the same).
-    return late.length >= 2 ? 'late' : null;
+    const raw = await (async () => {
+      // (Nothing under way, nothing to be told of — and after Forget me nothing registered: no "set up again" to offer.)
+      if (!(await underWay())) return null;
+      if (noPushHere(navigator.userAgent)) return 'firefox' as const;
+      if (!('Notification' in window) && iosBrowser() && !(await exported() || await isForgotten())) return 'ios-phrase' as const;
+      if (perm() !== 'granted') return perm() === 'default' ? 'ask' as const : 'denied' as const;
+      // (A subscription made, which the Worker refused: it doesn't send to this browser's push service.)
+      if (await noSubscription()) return (await db.kv.get<RegState>('reg'))?.endpoint ? 'pushhost' as const : 'nosub' as const;
+      // (Not while a subscription is being made or registered: a fresh profile's first takes ~25 s.)
+      if (!(await db.kv.get<RegState>('reg'))?.ok && !(await registering())) return 'reg' as const;
+      const week = Date.now() - 7 * 864e5, reset = (await db.kv.get<number>('notifReset')) ?? 0;
+      // Her moves that first came by a catch-up more than 15 min after she signed them, since the newest of her moves a push
+      // brought (by itself, ntfy's cache or the worker's catch-up it woke: notifications working again clear it) and since
+      // they were set up again here — the log's arrivals. (The newest 2,000 rows: the whole log, up to 20,000, was read on
+      // every change.)
+      const rows = (await db.latest<{ t: number; ev: string; kind?: number; mine?: boolean; path?: Path; dl?: number; hash?: string; result?: string }>('log', 2000)).filter(r => r.ev === 'arrival' && !r.mine && r.kind === RF.Type.turn && r.t > week);
+      const byPush = Math.max(0, ...rows.filter(r => r.path === 'push' || r.path === 'cache' || r.path === 'bg').map(r => r.t));
+      const late = rows.filter(r => r.t > Math.max(byPush, reset) && r.result === 'applied' && r.path === 'catchup' && (r.dl ?? 0) > 15 * 60e3);
+      // Two such moves at least (one late publish from her offline outbox looks the same).
+      return late.length >= 2 ? 'late' as const : null;
+    })();
+    return raw && raw !== 'reg' && raw !== 'late' && await db.kv.get('notifDismiss:' + raw) ? null : raw;
   });
   // (Chrome's "Unrestricted" battery offer waits for the Worker's send time, after the iPhone test: DESIGN §5.)
   const text = {
-    ask: 'You won’t hear about new moves while the app is closed.', denied: blockedText(), reg: 'The notification service hasn’t confirmed this device yet.',
+    ask: 'You won’t hear about new moves while the app is closed.', denied: blockedText(), 'ios-phrase': NO_API, reg: 'The notification service hasn’t confirmed this device yet.',
     // (Brave turns its push service off by default: keys.ts noSubscription.)
     nosub: 'This browser didn’t let the app subscribe: moves reach you when you open it. In Brave, turn on “Use Google services for push messaging” in its privacy settings, then set notifications up again.',
     pushhost: 'Rejoinder’s notification service can’t reach this browser’s push service: moves reach you when you open the app. Chrome, Edge, Firefox and Safari get notifications.',
     late: 'Recent moves only reached you when you opened the app.',
     firefox: 'Firefox for Android can’t get this app’s notifications: moves reach you when you open it, and your opponent can send them by message. Chrome gets notifications.',
   } as const;
+  // On Home, iOS Safari's own recovery-phrase card already covers Home Screen setup + phrase in one dismissible card.
+  const onHome = () => !hash() || hash() === '#/';
+  const canDismiss = () => state() !== 'reg' && state() !== 'late';
+  const canAct = () => state() !== 'denied' && state() !== 'ios-phrase' && state() !== 'firefox' && state() !== 'pushhost';
   return (
-    <Show when={state()}>
+    <Show when={state() && !(state() === 'ios-phrase' && onHome())}>
       <div class="card banner">
-        <b class="warn">{state() === 'firefox' ? 'No notifications in Firefox for Android.' : state() === 'pushhost' ? 'No notifications in this browser.' : 'Notifications may be off.'}</b> <span class="muted">{text[state()!]}</span>
+        <b class="warn">{state() === 'firefox' ? 'No notifications in Firefox for Android.' : state() === 'pushhost' || (state() === 'denied' && !('Notification' in window) && !IOS) ? 'No notifications in this browser.' : 'Notifications may be off.'}</b> <span class="muted">{text[state()!]}</span>
         {/* (Nothing to set up again where the browser or the service can't: a retry would only be refused again.) */}
-        <Show when={state() !== 'denied' && state() !== 'firefox' && state() !== 'pushhost'}>
-          <div class="row gap-top"><button class="primary" onClick={() => perm() === 'granted' ? setUpAgain() : askNotifications().then(() => send({ t: 'changed' }))}>{perm() === 'granted' ? 'Set up notifications again' : 'Turn on notifications'}</button></div>
-        </Show>
+        <div class="row gap-top">
+          <Show when={canAct()}><button class="primary" onClick={() => perm() === 'granted' ? setUpAgain() : askNotifications().then(() => send({ t: 'changed' }))}>{perm() === 'granted' ? 'Set up notifications again' : 'Turn on notifications'}</button></Show>
+          <Show when={canDismiss()}><button onClick={() => db.kv.set('notifDismiss:' + state()!, true).then(() => send({ t: 'changed' }))}>Don’t show this again</button></Show>
+        </div>
       </div>
     </Show>
   );
+}
+
+/** A list's rows, each made once and kept with its item by id: every re-read of the database (several as the app opens, then
+ *  with each arrival and receipt) gives new objects of the same games, and a card made anew between the mouse's press and
+ *  release loses the click. (A row reads its item as it is now.) */
+function Rows<T extends { id: string }>(props: { each: T[]; children: (x: T) => JSX.Element }) {
+  const each = createMemo(() => props.each);
+  return <For each={each().map(x => x.id)}>{id => {
+    let last = each().find(x => x.id === id)!;
+    return <ErrorBoundary fallback={e => { reportError(e); return <p class="card muted">A game this version of Rejoinder can’t show.</p>; }}>{props.children(new Proxy({} as T, { get: (_, k) => Reflect.get((last = each().find(x => x.id === id) ?? last), k) }))}</ErrorBoundary>;
+  }}</For>;
 }
 
 function Home() {
@@ -188,7 +238,12 @@ function Home() {
     // My events not on the relays yet, nor in the Worker's mailbox: a game whose head is one says "sending", not "sent"
     // (as GameView).
     sending: new Set((await db.all<OutEntry>('outbox')).filter(e => !e.done && !e.worker).map(e => e.id)),
-    offers: (await db.all<Offer>('offers')).filter(o => o.expires > now() && o.kind === 'friend' && !o.superseded),
+    offers: await (async () => {
+      const offers = await db.all<Offer>('offers'), crossed = new Set<string>();
+      // (Not a rematch invite of mine that hers for the same game wins over: apply.ts nextGame.)
+      for (const g of await db.all<Game>('games')) if (g.rematch && (await nextGame(g, offers, []))?.hers) crossed.add(g.id);
+      return offers.filter(o => o.expires > now() && o.kind === 'friend' && !o.superseded && !crossed.has(o.sentIn ?? o.rematchIn ?? ''));
+    })(),
     local: await allGames(),
     // Games with chat lines of hers not seen yet (chat.ts).
     // (Not a declined game's: its chat isn't shown.)
@@ -199,21 +254,33 @@ function Home() {
       for (const g of games) if (g.rematch && (await nextGame(g, offers, games))?.hers) out.add(g.id);
       return out;
     })(),
+    // The daily puzzle (DESIGN §10): today's, if this build's packs cover the date (re-read with the rest: past midnight,
+    // the next day's).
+    puzzle: await (async () => { const day = today(), p = packFor(day); return p ? { prog: (await progress(puzzleId(day, p))) ?? null } : null; })(),
+    phraseSeen: (await db.kv.get<number>('phraseSeen')) ?? 0,
   }));
   const [name, setName] = createSignal(localStorage.getItem('name') ?? '');
   const [err, setErr] = createSignal('');
   const [busy, setBusy] = createSignal(false);
   const [friend, setFriend] = createSignal(false);
+  // (Apart from the read above: for a player whose phrase was shown it waits for the referee.)
+  const shownFor = live(async () => await exported() || await isForgotten());
+  const openOffers = () => (data()?.offers ?? []).filter(o => !(data()?.games ?? []).some(g => g.offer === o.id));
+  /** A friend to hear from: a game under way, or an open invite. */
+  const waiting = () => sorted().some(g => !over(g) && !g.declined) || openOffers().length > 0;
   // Offered without blocking: on install, and at once in iOS Safari outside an installed app (DESIGN §7b).
-  const seen = live(() => db.kv.get<number>('phraseSeen'));
-  const shownFor = live(() => exported());
   // Offered after the first finished game too (DESIGN §14).
   // (After a first finished game, bot or friend; "Later" snoozes it a week.)
-  const phraseDue = () => NETWORK && !inApp && !((seen() ?? 0) > Date.now() - 7 * 864e5) && !shownFor() && (installed() || iosBrowser() || bots().some(b => b.over) || (data()?.games ?? []).some(g => g.terminal && !g.terminal.provisional));
-  // (By the last move, not the last write — her acks and my receipts bump `updated`; a finished game by its last write,
-  // its end being no move.)
-  const moved = (g: Game) => g.terminal && !g.terminal.provisional ? g.updated : (g.headAt ?? 0) * 1000 || g.created;
-  const sorted = () => [...(data()?.games ?? [])].sort((a, b) => (a.turn === 'me' ? 0 : 1) - (b.turn === 'me' ? 0 : 1) || moved(b) - moved(a));
+  const phraseDue = () => { const d = data(); return NETWORK && !inApp && !!d && any() && d.phraseSeen <= Date.now() - 7 * 864e5 && shownFor() === false && (installed() || iosBrowser() || bots().some(b => b.over) || d.games.some(g => g.terminal && !g.terminal.provisional)); };
+  // (By the last move, not the last write — her acks and my receipts bump `updated`; a finished game by its end, which may
+  // be no move.)
+  const moved = (g: Game) => over(g) ? g.endedAt ?? g.updated : (g.headAt ?? 0) * 1000 || g.created;
+  const sorted = () => [...(data()?.games ?? [])].sort((a, b) => Number(b.turn === 'me') - Number(a.turn === 'me') || Number(over(a)) - Number(over(b)) || moved(b) - moved(a));
+  /** Finished games with friends: the newest three, and any with something new in it, till the rest are asked for — else every
+   *  game played pushes the puzzle and "New game" further down. */
+  const [allDone, setAllDone] = createSignal(false);
+  const done = () => sorted().filter(over);
+  const doneShown = () => done().filter((g, i) => allDone() || i < 3 || data()?.herInvite.has(g.id) || data()?.chats.has(g.id));
   const bots = () => [...(data()?.local ?? [])].sort((a, b) => Number(!!a.broken) - Number(!!b.broken) || Number(b.myTurn && !b.over) - Number(a.myTurn && !a.over) || Number(a.over) - Number(b.over) || b.updated - a.updated);
   /** A bot game's score line, the second player's start included. */
   const line = (b: LocalGame) => {
@@ -240,7 +307,7 @@ function Home() {
       void p;
       const o = await createOffer(name().trim() || DEFAULT_NAME, tc, 'friend', 1, head() > 0 ? { pts: head(), to: headTo() } : undefined, even(), forWhom().trim() || undefined);
       go('#/o/' + o.id);
-    } catch (e) { setErr(String(e)); } finally { setBusy(false); }
+    } catch (e) { setErr(String((e as Error)?.message ?? e)); } finally { setBusy(false); }
   };
   // DESIGN §14: the bots' levels 1–8 (engine.ts BOTS); even luck the default (DESIGN §6b). (A new player starts at
   // level 5: the strongest bot averages ~450 against players' 320–370, DESIGN §14.)
@@ -250,14 +317,11 @@ function Home() {
     setBusy(true); setErr('');
     localStorage.setItem('botLevel', level()); localStorage.setItem('botEven', botEven() ? '1' : '0');
     try { go('#/b/' + await newBotGame(level(), undefined, botEven())); }
-    catch (e) { setErr(String(e).includes('unavailable') ? 'The bot isn’t available in this build.' : 'The bot couldn’t start: ' + String(e)); }
+    catch (e) { const m = String((e as Error)?.message ?? e); setErr(m.includes('unavailable') ? 'The bot isn’t available in this build.' : 'The bot couldn’t start: ' + m); }
     finally { setBusy(false); }
   };
   const any = () => !!(sorted().length || bots().length || data()?.offers.length);
-  // The daily puzzle (DESIGN §10): today's, if this build's packs cover the date (re-read with the rest: past midnight,
-  // the next day's).
   const seal = live(nextSeal);
-  const puzzle = live(async () => { const day = today(), p = packFor(day); return p ? { prog: (await progress(puzzleId(day, p))) ?? null } : null; });
   // The engine and the chosen bot's word graphs warm while Home is shown, so "Play the bot" opens at once.
   createEffect(() => warm(level()));
   // Network builds: the engine and its lists into the offline cache now, not at install (sw.ts __PRECACHE_LATER__).
@@ -270,17 +334,18 @@ function Home() {
           <a class="card" href={'#/g/' + g.id}>
             <b>{g.kind === 'soak' ? 'Delivery test with ' + g.oppName : 'vs ' + g.oppName}</b>
             <div class="muted">
-              <Show when={g.kind === 'friend' && g.turn === 'me'} fallback={g.kind === 'soak' ? 'delivery test' : g.declined ? (g.terminal?.end === 5 ? 'played in your other browser' : 'already taken') : g.terminal ? (g.terminal.provisional ? 'claimed on time' : ({ won: 'you won', lost: `${g.oppName} won`, tie: 'a tie', none: 'called off' } as Record<string, string>)[outcome(g) ?? 'none']) : `${g.oppName}’s turn${g.turn === 'opp' && g.lastMine && g.withheld?.id !== g.head ? data()?.delivered.has(g.id) ? ' · delivered ✓' : data()?.sending.has(g.head) ? ' · sending…' : ` · sent, waiting for ${g.oppName}’s phone` : ''}`}><span class="turn">Your turn{g.terminal?.provisional ? ` · ${g.oppName} claims the game on time` : ''}</span></Show>
-              {' · '}{paceLabel(g)}{ago(moved(g))}
+              <Show when={g.kind === 'friend' && g.turn === 'me'} fallback={g.kind === 'soak' ? 'delivery test' : g.declined ? (g.terminal?.end === 5 ? 'played in your other browser' : 'already taken') : g.terminal ? (g.terminal.provisional ? 'claimed on time' : ({ won: 'you won', lost: `${g.oppName} won`, tie: 'a tie', none: 'called off' } as Record<string, string>)[outcome(g) ?? 'none']) : `${g.oppName}’s turn${g.turn === 'opp' && g.lastMine && g.withheld?.id !== g.head ? data()?.delivered.has(g.id) ? ' · delivered ✓' : data()?.sending.has(g.head) ? ' · sending…' : ` · sent, not on ${g.oppName}’s device yet` : ''}`}><span class="turn">Your turn{g.terminal?.provisional ? ` · ${g.oppName} claims the game on time` : ''}</span></Show>
+              {' · '}{over(g) ? '' : paceLabel(g)}{ago(moved(g))}
             </div>
             <Show when={data()?.herInvite.has(g.id) && g.terminal && !g.terminal.provisional}><div class="turn">{g.oppName} invites you to a new game</div></Show>
             <Show when={data()?.chats.has(g.id)}><div class="turn">New message from {g.oppName}</div></Show>
           </a>
         );
+  // (Nothing before the first read: the list would push the rest down under a thumb already on its way. Said if it lasts.)
   return (
-    <>
+    <Show when={data() || data.error} fallback={<p class="card late">Opening your games… If this takes long, close the app and its other tabs, then open it again.</p>}>
       <Show when={phraseDue()}>
-        <div class="card banner"><b>Keep your recovery phrase.</b> <span class="muted">{iosBrowser() ? 'Safari may clear this site’s data after a week without a visit; the six words bring your player and your games with friends back (games against the bot stay on this device).' : 'Six words that bring your player and your games with friends back on another device.'}</span>
+        <div class="card banner"><Show when={iosBrowser() && waiting()} fallback={<><b>Keep your recovery phrase.</b> <span class="muted">{iosBrowser() ? 'Safari may clear this site’s data after a week without a visit; the six words bring your player and your games with friends back (not the ones against the bot).' : 'Six words that bring your player and your games with friends back on another device.'}</span></>}><b class="warn">Notifications are off.</b> <span class="muted">On an iPhone or iPad they need Rejoinder on your Home Screen, which starts empty: save your recovery phrase first, then Share › Add to Home Screen and enter its six words there. Games against the bot stay here.</span></Show>
           <div class="row gap-top"><a class="button" href="#/settings">Show it</a><button onClick={() => db.kv.set('phraseSeen', Date.now()).then(() => send({ t: 'changed' }))}>Later</button></div>
         </div>
       </Show>
@@ -288,25 +353,28 @@ function Home() {
         <div class="card banner"><b>A new version is ready.</b> <button class="primary" onClick={() => location.reload()}>Reload</button></div>
       </Show>
       {/* DESIGN §14 P0a: your games, the daily puzzle, a new game. */}
-      <Show when={any()}><h3 class="section">Your games</h3></Show>
+      <Show when={data.error}><div class="card"><p>Couldn’t read your games ({String(data.error?.message ?? data.error)}).</p><div class="row gap-top"><button class="primary" disabled={data.loading} onClick={() => send({ t: 'changed' })}>Try again</button></div></div></Show>
+      <Show when={any()}><h2 class="section">Your games</h2></Show>
       <div class="list">
         {/* Your turn first (DESIGN §7c): a friend waiting on me before unfinished bot games. */}
-        <For each={sorted().filter(g => g.kind === 'friend' && g.turn === 'me')}>{g => friendCard(g)}</For>
-        <For each={bots().filter(b => !b.over)}>{b => (
+        <Rows each={sorted().filter(g => g.kind === 'friend' && g.turn === 'me')}>{friendCard}</Rows>
+        <Rows each={bots().filter(b => !b.over)}>{b => (
           <a class="card" href={'#/b/' + b.id}><b>vs the bot · {botOf(b).name}</b>
             <div class="muted"><Show when={!b.broken} fallback="made by an earlier version: can’t be opened"><Show when={b.myTurn} fallback="Bot’s turn"><span class="turn">Your turn</span></Show> · {line(b)}</Show> · {ago(b.updated)}</div></a>
-        )}</For>
-        <For each={sorted().filter(g => !(g.kind === 'friend' && g.turn === 'me'))}>{g => friendCard(g)}</For>
-        <For each={data()?.offers.filter(o => !(data()?.games ?? []).some(g => g.offer === o.id))}>{o => (
-          <a class="card" href={'#/o/' + o.id}><b>Invite</b>
+        )}</Rows>
+        <Rows each={sorted().filter(g => !over(g) && !(g.kind === 'friend' && g.turn === 'me'))}>{friendCard}</Rows>
+        <Rows each={openOffers()}>{o => (
+          <a class="card" href={'#/o/' + o.id}><b>{inviteFor(o.nick ?? data()?.games.find(g => g.id === (o.sentIn ?? o.rematchIn))?.oppName, 'Invite')}</b>
             <div class="muted">Waiting for someone to accept · expires in {about(o.expires - now())}</div></a>
-        )}</For>
-        <For each={bots().filter(b => b.over).slice(0, 3)}>{b => (
+        )}</Rows>
+        <Rows each={doneShown()}>{friendCard}</Rows>
+        <Show when={doneShown().length < done().length}><p><button class="link" onClick={() => setAllDone(true)}>All {done().length} finished games</button></p></Show>
+        <Rows each={bots().filter(b => b.over).slice(0, 3)}>{b => (
           <a class="card" href={'#/b/' + b.id}><b>vs the bot · {botOf(b).name}</b><div class="muted">Finished {line(b)} · {ago(b.updated)}</div></a>
-        )}</For>
+        )}</Rows>
       </div>
-      <Show when={NETWORK && !any()}><p class="muted small"><a href="#/settings">Already playing on another device?</a></p></Show>
-      <Show when={puzzle()}>{z =>
+      <Show when={NETWORK && !any()}><p class="muted small"><a href="#/settings/restore">Already playing on another device?</a></p></Show>
+      <Show when={data()?.puzzle}>{z =>
         <a class="card" href="#/puzzle"><b>Daily puzzle</b>
           <div class="muted">{(p => !p?.played.length ? 'Five turns, the same racks for everyone today' : p.played.length === p.tops.length ? `Today: ${percent(p)}% of the top scores` : `Turn ${p.played.length + 1} of ${p.tops.length} waiting`)(z().prog)}</div></a>}
       </Show>
@@ -327,7 +395,7 @@ function Home() {
         <Show when={NETWORK && friend()}>
           <label class="field gap-top" for="name">Your name, as your friend will see it</label>
           <input id="name" placeholder="Your name" value={name()} onInput={e => setName(e.currentTarget.value)} maxLength={NAME_MAX} />
-          <label class="field gap-top" for="for">Who it’s for (optional: only your notifications use it)</label>
+          <label class="field gap-top" for="for">Who it’s for (optional: only you see it)</label>
           <input id="for" placeholder="e.g. Mom" value={forWhom()} onInput={e => setForWhom(e.currentTarget.value)} maxLength={NAME_MAX} />
           <label class="field gap-top">Head start (optional)</label>
           <div class="row">
@@ -358,7 +426,7 @@ function Home() {
           <button onClick={() => install()}>Install</button></div>
       </Show>
       <p class="center"><a class="muted" href="#/words">Look up a word</a> · <a class="muted" href="#/about">About</a> · <a class="muted" href="#/privacy">Privacy</a> · <a class="muted" href="#/debug">Report a problem</a></p>
-    </>
+    </Show>
   );
 }
 
@@ -386,10 +454,10 @@ function Nick(props: { g: Game }) {
   };
   return (
     <Show when={!props.g.nick || edit()} fallback={<p class="muted small">Notifications call them “{props.g.nick}” · <button class="link" onClick={() => setEdit(true)}>change</button></p>}>
-      <div class="row small"><span class="muted">Name in your notifications:</span>
+      <form class="row small" onSubmit={e => { e.preventDefault(); save(); }}><span class="muted">Name in your notifications:</span>
         <input value={v()} placeholder={props.g.oppName} onInput={e => setV(e.currentTarget.value)} maxLength={NAME_MAX} aria-label="Name in your notifications" />
-        <button onClick={save}>Save</button>
-        <Show when={!props.g.nick && !v().trim() && props.g.oppName && props.g.oppName !== DEFAULT_NAME}><button class="link" onClick={() => { setV(props.g.oppName); save(); }}>Use “{props.g.oppName}”</button></Show></div>
+        <button type="submit">Save</button>
+        <Show when={!props.g.nick && !v().trim() && props.g.oppName && props.g.oppName !== DEFAULT_NAME}><button type="button" class="link" onClick={() => { setV(props.g.oppName); save(); }}>Use “{props.g.oppName}”</button></Show></form>
       <Show when={!props.g.nick}><p class="muted small">Until you save one they say “your opponent”.</p></Show>
     </Show>
   );
@@ -405,9 +473,9 @@ function Privacy() {
       <Show when={NETWORK} fallback={<p>This version plays the bot on this device only: it talks to nothing but this site.</p>}>
         <h3 class="section">Who else your app talks to</h3>
         <ul>
-          <li><b>Nostr relays</b> carry games between players: {BUILD_RELAYS.map(r => new URL(r.url).host).join(', ')}, and those an invite names. They see your IP address and store your game's messages, encrypted end to end under keys made for that game alone (not your player). Once your recovery phrase is shown or saved to a passkey, they also keep an encrypted copy of each of your games for your other devices, all signed by one key of yours: a relay can count your games and see when they change, not what they hold.</li>
+          <li><b>Nostr relays</b> carry games between players: {BUILD_RELAYS.map(r => new URL(r.url).host).join(', ')}, and those an invite or an earlier version names. They see your IP address and store your game's messages, encrypted end to end under keys made for that game alone (not your player). Once your recovery phrase is shown or saved to a passkey, they also keep an encrypted copy of each of your games for your other devices, all signed by one key of yours: a relay can count your games and see when they change, not what they hold.</li>
           <Show when={PUSH.worker} fallback={<li><b>{new URL(PUSH.base).host}</b> (an ntfy service) delivers notifications: it sees your IP address, this browser’s push address and your notification topics.</li>}>
-            <li><b>{new URL(PUSH.base).host}</b> (Rejoinder’s own notification service, run by the people looking after Rejoinder on Cloudflare) delivers notifications: it sees your IP address, this browser’s push address and your notification topics. It also keeps your games’ latest moves for you, encrypted, for up to 60 days — so a move reaches you even if relays lose it — and your invites’ short links, encrypted and unsigned by you, until they expire (a week at most). “Forget me” in Settings deletes your push address, topics and the moves kept there at once.</li>
+            <li><b>{new URL(PUSH.base).host}</b> (Rejoinder’s own notification service, run by the people looking after Rejoinder on Cloudflare) delivers notifications: it sees your IP address, this browser’s push address and your notification topics. It also keeps your games’ latest moves for you, encrypted, for up to 60 days — so a move reaches you even if relays lose it — and your invites’ short links, encrypted and unsigned by you, until they expire (a week at most). “Forget me” in Settings deletes your push address, topics and the moves kept there at once; a game in progress or an open invite puts the address and topics back, to go on notifying you.</li>
           </Show>
           <li><b>Your opponent's notification service</b> (the one their app names) receives your moves, encrypted, so they reach their phone.</li>
           <li>Anyone holding one of your invite links knows that invite’s notification topic (that’s how its first answer reaches you); it changes if it is flooded. Anyone who has played you knows your topic, so {PUSH.worker ? 'they could send to it — only your app can read what it keeps' : 'they could read the games’ messages it carries (encrypted, under keys only you two hold) and when they were sent'}.</li>
@@ -417,7 +485,7 @@ function Privacy() {
         <h3 class="section">What isn't sent</h3>
         <p>No analytics or advertising. "Report a problem" only copies a log, encrypted for the people looking after Rejoinder, for you to send yourself.</p>
         <h3 class="section">Forgetting</h3>
-        <p>Clearing this site's data in your browser removes your player and games from this device. “Forget me” in Settings asks the relays to delete the copies kept for your other devices and your moves in finished games{PUSH.worker ? ' — Rejoinder’s notification service deletes those from your opponents’ mailboxes too — and deletes what that service keeps for you' : ''}. Copies of your games' encrypted messages may stay on relays.</p>
+        <p>Clearing this site's data in your browser removes your player and games from this device — press “Forget me” first: nothing can ask for the rest afterwards. “Forget me” in Settings asks the relays to delete the copies kept for your other devices and your moves in finished games{PUSH.worker ? ' — Rejoinder’s notification service deletes those from your opponents’ mailboxes too — and deletes what that service keeps for you' : ''}. Copies of your games' encrypted messages may stay on relays.</p>
       </Show>
       <p><a href="#/">Back to your games</a></p>
     </div>
@@ -443,27 +511,32 @@ function SharedElsewhere(props: { why: string }) {
   );
 }
 
+const [toast, setToast] = createSignal('');
+const sayToast = (m: string) => { setToast(m); setTimeout(() => setToast(t => t === m ? '' : t), 5000); };
+
 /** The share sheet; else the clipboard, saying so. `url` absent: text only (standalone iOS nudges). */
 function share(text: string, url?: string) {
-  const say = (m: string) => { setToast(m); setTimeout(() => setToast(t => t === m ? '' : t), 5000); };
   const all = url ? `${text} ${url}` : text;
   // Where copying isn't allowed either, the text to copy by hand.
   const byHand = () => { window.prompt('Copy this and paste it into your chat:', all); };
-  const copy = () => { if (!navigator.clipboard) byHand(); else navigator.clipboard.writeText(all).then(() => say('Copied — paste it into your chat.'), byHand); };
+  const copy = () => { if (!navigator.clipboard) byHand(); else navigator.clipboard.writeText(all).then(() => sayToast('Copied — paste it into your chat.'), byHand); };
   // A cancelled sheet is the player's choice; any other refusal falls back to copying.
   if (navigator.share) navigator.share(url ? { text, url } : { text }).catch(e => { if ((e as Error)?.name !== 'AbortError') copy(); });
   else copy();
 }
-const [toast, setToast] = createSignal('');
 
 function OfferView(props: { id: string }) {
   const data = live(async () => {
     const o = await db.get<Offer>('offers', props.id), sentIn = o?.sentIn ?? o?.rematchIn;
+    const last = sentIn ? await db.get<Game>('games', sentIn) : undefined;
+    const after = last && await nextGame(last, await db.all<Offer>('offers'), await db.all<Game>('games'));
     return {
       o,
       games: (await db.all<Game>('games')).filter(g => g.offer === props.id),
       // The finished game a rematch invite goes in: sent, or waiting for its short link (games.ts noteRematch).
-      sentTo: sentIn ? { name: (await db.get<Game>('games', sentIn))?.oppName, sent: !!o?.sentIn } : undefined,
+      sentTo: sentIn ? { name: last?.oppName, sent: !!o?.sentIn } : undefined,
+      // (We invited each other at once, and hers is the one to take — else both would wait here for the other — or was taken.)
+      hers: after?.hers, later: o?.superseded ? after?.later : undefined,
     };
   });
   const [link] = createResource(() => data()?.o, o => inviteLink(o));
@@ -482,6 +555,19 @@ function OfferView(props: { id: string }) {
   /** As many takers as the invite allows. */
   const used = () => !!data()?.o?.max && accepts().filter(g => !g.declined).length >= data()!.o!.max!;
   const sentTo = () => data()?.sentTo;
+  /** Withdrawn once the relays were asked whether someone accepted while this device was away (4 s at most; the first to
+   *  answer, the others a moment more): then the invite is used, and stays. */
+  const [cancelling, setCancelling] = createSignal(false);
+  const cancelIt = async () => {
+    const h = location.hash;
+    if (!confirm('Cancel this invite? Whoever has it already can still accept it, and would wait for you in a game you won’t see: tell them.')) return;
+    setCancelling(true);
+    // (The app just opened: its relays are still being set up. Connected anew: a connection that died unnoticed answers
+    // nothing.)
+    const asked = (async () => { for (let i = 0; !pool && i < 40; i++) await sleep(100); pool?.revive(61e3); await pool?.resync(false, props.id); await sleep(500); })();
+    await Promise.race([asked, sleep(4000)]).catch(() => {});
+    if (await cancelOffer(props.id).finally(() => setCancelling(false)) && location.hash === h) go('#/');
+  };
   /** Extra Accepts are loud (DESIGN §6): by name (normalised as apply.ts's sameFriend), whose same-name Accepts the
    *  inviter chooses between in the game screen. */
   const extras = () => {
@@ -495,36 +581,49 @@ function OfferView(props: { id: string }) {
       : `${l.length} accepts — the first is played${data()!.o!.max ? '; the others were declined automatically, and nobody loses anything' : ''}.`;
   };
   return (
-    <Show when={data()?.o} fallback={<div class="card">This invite is gone.</div>}>
+    <Show when={data()?.o} fallback={<div class="card">{data.error ? <><p>Couldn’t load this invite ({String(data.error?.message ?? data.error)}).</p><div class="row gap-top"><button class="primary" disabled={data.loading} onClick={() => data.refresh()}>Try again</button></div></> : !data() ? 'Loading…' : 'This invite is gone.'}</div>}>
+      <Show when={!data()!.hers} fallback={<div class="card"><b>{sentTo()?.name} invites you to a new game</b><p class="muted">You invited each other at the same moment: take this one.</p><div class="row gap-top"><a class="button primary" href={'/' + data()!.hers}>Open the invite</a></div></div>}>
+      <Show when={!data()!.later || accepts().length} fallback={<div class="card"><b>Your next game with {sentTo()?.name}</b><div class="row gap-top"><a class="button primary" href={'#/g/' + data()!.later!.id}>Open it</a></div></div>}>
       <div class="card">
-        <h2>Invite a friend</h2>
-        <Show when={!used()} fallback={<p>{accepts().find(g => !g.declined)?.oppName} accepted: this invite is used.</p>}>
+        <h2>{inviteFor(data()!.o!.nick ?? sentTo()?.name, 'Invite a friend')}</h2>
+        <Show when={!used()} fallback={<Show when={accepts().find(g => !g.declined)}>{g => <><p>{g().oppName} accepted.</p><p><a class="button primary" href={'#/g/' + g().id}>Open the game</a></p></>}</Show>}>
           {/* (Expired unanswered: nothing to share — a new invite instead.) */}
           <Show when={data()!.o!.expires > (tick(), now()) || accepts().length} fallback={<><p>This invite expired before anyone accepted it.</p><p><a class="button primary" href={(id => id ? '#/g/' + id : '#/')(data()!.o!.sentIn ?? data()!.o!.rematchIn)}>Make a new one</a></p></>}>
           <Show when={sentTo()?.name}><p class={sentTo()!.sent ? 'ok' : 'muted'}>{sentTo()!.sent ? `Sent to ${sentTo()!.name} in your game ✓` : `It goes to ${sentTo()!.name} in your game once its short link is up`} — or send the link another way.</p></Show>
           <p>Send this link to the person you want to play. {data()!.o!.max === 1 ? 'The first to accept plays. ' : ''}The invite expires in {about(data()!.o!.expires - now())}.</p>
           <Show when={data()!.o!.short || waited()} fallback={<p class="muted">Making a short link…</p>}>
-            <input class="wide" readonly value={link()} onFocus={e => e.currentTarget.select()} />
+            <input class="wide" readonly aria-label="The invite’s link" value={link()} onFocus={e => e.currentTarget.select()} />
             <div class="row gap-top"><button class="primary" onClick={() => share('Play Rejoinder with me — a free word game, no account or ads', link() ?? '')}>Share</button>
               <button onClick={() => setQrOn(v => !v)} aria-expanded={qrOn()}>QR code</button></div>
             <Show when={qrOn() && link()} keyed>{l => <div class="gap-top"><Qr text={l} label="QR code of the invite link" /><p class="muted small">Your friend scans it with their phone’s camera.</p></div>}</Show>
           </Show>
-          <Show when={!accepts().length}><p class="muted small"><button class="link" onClick={() => confirm('Cancel this invite? Anyone who opens the link afterwards finds no game.') && cancelOffer(props.id).then(() => go('#/'))}>Cancel this invite</button></p></Show>
+          <Show when={!accepts().length}><p class="muted small"><button class="link" disabled={cancelling()} onClick={cancelIt}>{cancelling() ? 'Cancelling…' : 'Cancel this invite'}</button></p></Show>
           </Show>
         </Show>
       </div>
+      </Show>
+      </Show>
       <Show when={extras()}><div class="card banner"><b class="warn">{extras()}</b></div></Show>
-      <For each={accepts()}>{g => <a class="card" href={'#/g/' + g.id}><b>{g.oppName} accepted</b><div class="muted">{ago(g.created)}{g.declined ? ' · declined automatically' : ''}</div></a>}</For>
+      {/* (One accept and the invite used by it: its game is the button above.) */}
+      <Rows each={used() && accepts().length === 1 ? [] : accepts()}>{g => <a class="card" href={'#/g/' + g.id}><b>{g.oppName} accepted</b><div class="muted">{ago((g.acceptKey?.[0] ?? 0) * 1000 || g.created)}{g.declined ? ' · declined automatically' : ''}</div></a>}</Rows>
     </Show>
   );
 }
 
 function JoinLink(props: { s: string }) {
-  // The short form (16 bytes) is fetched from relays; the self-contained one is the link itself (DESIGN §5).
-  const [inv] = createResource(() => props.s, s => s.length === 22 ? fetchShort(s) : parseInvite(s));
-  return <Show when={!inv.loading} fallback={<div class="card">Opening the invite…</div>}>
+  // Match locally against stored games first (both seats, existing/restored, works offline without hitting relays),
+  // redirecting via location.replace so browser Back exits cleanly in one tap.
+  const [inv, { refetch }] = createResource(() => props.s, async s => {
+    try {
+      const existing = await findGameByInvite(s);
+      // (Left for another screen meanwhile: no redirect.)
+      if (existing) { if (location.hash === '#j=' + s) location.replace('#/g/' + existing); return 'redirect' as const; }
+      return await (s.length === 22 ? fetchShort(s) : parseInvite(s));
+    } catch { return 'offline' as const; }   // (the referee module didn't load: once its timeout, not twice)
+  });
+  return <Show when={!inv.loading && inv() !== 'redirect'} fallback={<div class="card">Opening the invite…</div>}>
     <Show when={inv() !== 'unknown-list'} fallback={<div class="card">This invite was made with a newer version of Rejoinder. Reload the page to update, then open the link again.</div>}>
-      <Show when={inv() !== 'offline'} fallback={<div class="card">This invite needs the network to open. Check your connection, then open the link again.</div>}>
+      <Show when={inv() !== 'offline'} fallback={<div class="card"><p>This invite needs the network to open. Check your connection.</p><div class="row gap-top"><button class="primary" onClick={() => refetch()}>Try again</button></div></div>}>
         <Show when={inv() !== 'newer'} fallback={<div class="card">This invite was made with another version of Rejoinder. Reload the page to update and open the link again; if that doesn’t help, ask for a new invite.</div>}>
         <Show when={inv() !== 'gone'} fallback={<div class="card">This invite has expired or can’t be found. Ask for a new one.</div>}>
           <Join invite={(inv() as Invite | null) ?? null} />
@@ -563,11 +662,11 @@ function Join(props: { invite: Invite | null }) {
     await db.kv.set('passkey', { at: Date.now(), seed: hex(seed) });
     setBack(true);
     send({ t: 'changed' });
-    // Its games come in from the self-index (an Accept made elsewhere is adopted by accept() itself).
-    indexSync().catch(() => 0);
+    // Its games come in from the self-index (an Accept made elsewhere is adopted by accept() itself), its name with them.
+    indexSync().then(bringName).then(() => setName(n => n || (localStorage.getItem('name') ?? ''))).catch(() => 0);
   })().catch(e => setErr(String((e as Error)?.message ?? e)));
   const go2 = async () => {
-    if (!i) return;
+    if (!i || busy()) return;
     const tapAt = Date.now();
     setBusy(true);
     const p = perm() === 'default' ? askNotifications() : null;
@@ -580,12 +679,14 @@ function Join(props: { invite: Invite | null }) {
       if (callThem() && cleanName(i.n)) await db.update<Game>('games', g.id, c => c && { ...c, nick: cleanName(i.n) });
       // Tap-to-rack (DESIGN §14: the soak measures it): from this tap to the game showing (GameView).
       await db.kv.set('tapAt:' + g.id, tapAt);
-      go('#/g/' + g.id);
+      location.replace('#/g/' + g.id);
     } catch (e) { setErr(e instanceof Error ? e.message : String(e)); setBusy(false); }
   };
   // Said before the Accept tap: an expired invite, or one's own.
   // (Mine from another device too: the offer key follows from my identity.)
   const [mine] = createResource(() => i?.o, async () => !inApp && !!i && await ownInvite(i));
+  /** What only a first visit needs: a way to the player's other device, a name for the friend. */
+  const [first] = createResource(() => i, async i => ({ device: await holdsNothing(), friend: !(await knownNick(i.inviter)) }));
   return (
     <Show when={i} fallback={<div class="card">This link is damaged. Ask for a new one.</div>}>
     <Show when={i!.x * 1000 > now()} fallback={<div class="card">This invite has expired. Ask {i!.n} for a new one.</div>}>
@@ -595,24 +696,24 @@ function Join(props: { invite: Invite | null }) {
         <Show when={i!.h}><p>Head start: +{i!.h!.pts} to {i!.h!.to === 'taker' ? 'you' : i!.n}.</p></Show>
         <Show when={!i!.s && i!.t[0] > 0}><p>{paceText(i!.t[0] * 1000)} per move{i!.t[1] ? `, with ${paceText(i!.t[1] * 1000)} in the bank` : ''}.</p></Show>
         <Show when={!i!.s}><p class="muted">{i!.even ? 'Even luck is on: the draws are balanced, so neither of you ends up with much luckier tiles.' : 'Even luck is off: tiles are drawn at random.'}</p></Show>
-        <Show when={!inApp}><p class="muted">{i!.s ? 'This device will receive a silent test move now and then and confirm it. Install the app and allow notifications, then leave it be.' : noPushHere(navigator.userAgent) ? 'Firefox for Android can’t get this app’s notifications; Chrome can.' : 'Allow notifications when asked, so you hear when it’s your turn.'}</p></Show>
+        <Show when={!inApp && (i!.s || perm() === 'default' || noPushHere(navigator.userAgent) || (IOS && !installed()))}><p class="muted">{i!.s ? 'This device will receive a silent test move now and then and confirm it. Install the app and allow notifications, then leave it be.' : noPushHere(navigator.userAgent) ? 'Firefox for Android can’t get this app’s notifications; Chrome can.' : IOS && !installed() ? 'To hear when it’s your turn, an iPhone or iPad needs Rejoinder on your Home Screen (Share › Add to Home Screen): best before you accept.' : 'Allow notifications when asked, so you hear when it’s your turn.'}</p></Show>
         <Show when={!inApp} fallback={<p class="warn">This link opened inside another app, which would keep the game to itself. Open it in {IOS ? 'Safari' : 'Chrome'} instead (⋮ or Share › Open in browser), then accept there.</p>}>
-          <div class="row">
+          <form class="row" onSubmit={e => { e.preventDefault(); go2(); }}>
             <input placeholder={i!.s ? 'Name this device (e.g. Mum’s phone)' : 'Your name'} autocomplete="username webauthn" value={name()} onInput={e => setName(e.currentTarget.value)} maxLength={NAME_MAX} />
-            <button class="primary" disabled={busy()} onClick={go2}>{i!.s ? 'Start' : 'Accept'}</button>
-          </div>
+            <button type="submit" class="primary" disabled={busy()}>{i!.s ? 'Start' : 'Accept'}</button>
+          </form>
           {/* DESIGN §5: notifications name her only as the receiver chooses — this one tap, or later in the game. */}
-          <Show when={!i!.s && cleanName(i!.n) && cleanName(i!.n) !== DEFAULT_NAME}>
+          <Show when={!i!.s && cleanName(i!.n) !== DEFAULT_NAME && first()?.friend}>
             <label class="check small"><input type="checkbox" checked={callThem()} onChange={e => setCallThem(e.currentTarget.checked)} /> Call them “{cleanName(i!.n)}” in your notifications</label>
           </Show>
         </Show>
         <Show when={back()}><p class="ok">Welcome back: you’ll play as the player from your passkey.</p></Show>
         <Show when={err()}><p class="bad">{err()}</p></Show>
         <Show when={IOS && !installed()}>
-          <p class="muted">Installed Rejoinder? <button class="link" onClick={() => navigator.clipboard?.writeText(location.href)}>Copy the invite</button>, open the app, and paste it there.</p>
+          <p class="muted">Installed Rejoinder? <button class="link" onClick={() => { const p = () => window.prompt('Copy this invite:', location.href); navigator.clipboard ? navigator.clipboard.writeText(location.href).then(() => sayToast('Copied — open Rejoinder and tap Paste invite.'), p) : p(); }}>Copy the invite</button>, open the app, and paste it there.</p>
         </Show>
         {/* (The invite kept: once the player is carried on, Settings leads back to it.) */}
-        <Show when={!inApp}><p class="muted small"><a href="#/settings" onClick={() => { try { sessionStorage.setItem('afterRestore', location.hash); } catch { /* storage blocked */ } }}>Already playing on another device?</a></p></Show>
+        <Show when={!inApp && first()?.device}><p class="muted small"><a href="#/settings/restore" onClick={() => { try { sessionStorage.setItem('afterRestore', location.hash); } catch { /* storage blocked */ } }}>Already playing on another device?</a></p></Show>
       </div>
     </Show>
     </Show>
@@ -672,13 +773,13 @@ function brokenForThem(mine: StoredEvent[]): boolean {
 function resultLine(g: Game): string {
   const o = outcome(g);
   const t = g.terminal;
-  if (t?.provisional) return g.turn === 'opp' ? `You claimed the game on time.` : `${g.oppName} claims the game on time.`;
+  if (t?.provisional) return g.turn === 'opp' ? `The win is claimed: ${g.oppName}’s time ran out.` : `${g.oppName} claims the game on time.`;
   if (!o || !t) return '';
-  // Mine first, each with its start (the second player's, any head start), as the board's scores show them.
-  // (Game.scores is mine first; starts are by seat.)
+  // The winner's first ("Ana won, 368–351"), each with its start (the second player's, any head start), as the board's scores
+  // show them. (Game.scores is mine first; starts are by seat.)
   const me_ = seat(g), st = g.starts ?? [0, 0];
   const mine = g.scores[0] + st[me_], hers = g.scores[1] + st[1 - me_];
-  const sc = `${mine}–${hers}`;
+  const sc = o === 'lost' ? `${hers}–${mine}` : `${mine}–${hers}`;
   // An abort: both agreed (seat 2: nothing counts), or one side declined (the taker) or withdrew (the inviter) before
   // the inviter's first move — a loss for that side (DESIGN §6).
   const quit = t.seat === seat(g) ? (g.host ? 'You withdrew the game' : 'You declined the game') : (g.host ? `${g.oppName} declined the game` : `${g.oppName} withdrew the game`);
@@ -693,7 +794,11 @@ function resultLine(g: Game): string {
 
 
 function GameView(props: { id: string }) {
-  navigator.serviceWorker?.getRegistrations().then(rs => rs.forEach(r => r.getNotifications({ tag: 'g:' + props.id }).then(ns => ns.forEach(n => n.close()))));
+  // Its notifications closed whenever it's in sight (not by a page loaded out of it, which would take back a push's alert).
+  const seen = () => { if (document.visibilityState === 'visible') closeNotifications(props.id).catch(() => {}); };
+  seen();
+  document.addEventListener('visibilitychange', seen);
+  onCleanup(() => document.removeEventListener('visibilitychange', seen));
   const data = live(async () => {
     const g = await db.get<Game>('games', props.id);
     // My own moves (and Accept), newest first: the delivered tick reads their receipts.
@@ -706,7 +811,8 @@ function GameView(props: { id: string }) {
     const after = g ? await nextGame(g, await db.all<Offer>('offers'), await db.all<Game>('games')) : null;
     const next = after?.later ? { text: `Your next game with ${g!.oppName}`, href: '#/g/' + after.later.id } : after?.mine ? { text: `You invited ${g!.oppName} to a new game`, href: '#/o/' + after.mine.id } : null;
     const hers = after?.hers;
-    return { g, evs, out, refused, next, hers };
+    // (The same friend's other Accepts, while neither game has started: chosen between below, before the board shows.)
+    return { g, evs, out, refused, next, hers, twins: g ? await twinsOf(g) : [] };
   });
   const g = () => data()?.g;
   const next = () => data()?.next;
@@ -727,37 +833,41 @@ function GameView(props: { id: string }) {
   // cache (sw.ts __PRECACHE_LATER__).
   let precached = false;
   createEffect(() => { if (!precached && g()?.kind === 'friend' && !joining()) { precached = true; navigator.serviceWorker?.ready.then(r => r.active?.postMessage({ t: 'precache-later' })).catch(() => {}); } });
-  const twins = live(async () => { const x = await db.get<Game>('games', props.id); return x ? twinsOf(x) : []; });
+  const twins = () => data()?.twins ?? [];
   // The board shown (no twin to choose between): marked — the same friend's Accept arriving later is set aside, the rack
   // having shown (DESIGN §6; device-local, so only twins go by it).
   createEffect(() => {
     const x = g();
-    if (x?.host && x.kind === 'friend' && !x.declined && !x.shown && twins.state === 'ready' && !twins()!.length)
+    if (x?.host && x.kind === 'friend' && !x.declined && !x.shown && !twins().length)
       db.update<Game>('games', x.id, c => c && !c.declined && !c.shown ? { ...c, shown: true } : undefined).catch(() => {});
   });
   // (A twin whose friend moved by a path that settles nothing — a rebuild, a self-index merge — is set aside on open.)
   let settled = false;
   createEffect(() => { const x = g(); if (!settled && x?.host && x.offer && !x.declined && x.seq > 2) { settled = true; settleOffer(x.offer).catch(() => {}); } });
   const [moveErr, setMoveErr] = createSignal('');
-  /** The game's events from relays now (DESIGN §6: fetched and applied before signing anything but a claim); true when
-   *  a relay answered fully. */
+  const [acting, setActing] = createSignal(false);
+  /** One thing at a time, the game read again before the next: a second tap mustn't act on what the first has changed. */
+  const act = async (f: () => Promise<unknown>, refused = 'That can’t be done any more: the game has moved on.') => {
+    if (acting()) return;
+    setMoveErr(''); setActing(true);
+    try { await f(); await data.refresh(); }
+    catch (e) { setMoveErr(e instanceof RF.RefereeError && e.status === 8 ? refused : String((e as Error)?.message ?? e)); }
+    finally { setActing(false); }
+  };
   const outOf = (id: string) => data()?.out.find(o => o.id === id);
   /** Keeps one of the same friend's Accepts: the others declared `switched` (each after its game's fetch). */
-  const keepTwin = async (id: string) => {
-    setMoveErr('');
-    try {
-      // (My other device may have chosen already, or the friend moved meanwhile: every one is fetched first, and the
-      // choice stands only if nothing changed — else the screen shows what's there now.)
-      const all = [g()!, ...(twins() ?? [])];
-      for (const x of all) await pool?.resync(false, x.id);
-      const now_ = await Promise.all(all.map(x => db.get<Game>('games', x.id)));
-      if (now_.some(x => !x || x.declined || x.seq > 2)) throw new Error('Something changed meanwhile (a move, or your other device chose): look again.');
-      for (const o of all.filter(x => x.id !== id)) await declare(o.id, RF.Declare.switched, async () => {
-        if (((await db.get<Game>('games', o.id))?.seq ?? 0) > 2) throw new Error(`${o.oppName} has just moved in that one: look again.`);
-      });
-      if (id !== props.id) go('#/g/' + id);
-    } catch (e) { setMoveErr(String((e as Error)?.message ?? e)); }
-  };
+  const keepTwin = (id: string) => act(async () => {
+    // (My other device may have chosen already, or the friend moved meanwhile: every one is fetched first, and the
+    // choice stands only if nothing changed — else the screen shows what's there now.)
+    const all = [g()!, ...twins()];
+    for (const x of all) await pool?.resync(false, x.id);
+    const now_ = await Promise.all(all.map(x => db.get<Game>('games', x.id)));
+    if (now_.some(x => !x || x.declined || x.seq > 2)) throw new Error('Something changed meanwhile (a move, or your other device chose): look again.');
+    for (const o of all.filter(x => x.id !== id)) await declare(o.id, RF.Declare.switched, async () => {
+      if (((await db.get<Game>('games', o.id))?.seq ?? 0) > 2) throw new Error(`${o.oppName} has just moved in that one: look again.`);
+    });
+    if (id !== props.id) go('#/g/' + id);
+  });
   /** DESIGN §5: a "delivered to Ana" tick on my latest chain event while she is to move — the view's acked (her stated
    *  receipt, whichever device of mine made it) — delivered only, never "seen" (no social pressure); its absence
    *  explained, never left to read as the app failing; how and when are in Report a problem's view. */
@@ -767,22 +877,29 @@ function GameView(props: { id: string }) {
     if (x.acked != null) return `Delivered to ${x.oppName} ✓`;
     if (outOf(x.head) && !outOf(x.head)!.done && !outOf(x.head)!.worker) return 'Sending…';
     // (How many relays or which software took it is Report a problem's: DESIGN §5.)
-    return `Sent — ${x.oppName}’s phone hasn’t received it yet (usual while it’s asleep)`;
+    return `Sent — not on ${x.oppName}’s device yet (usual while it’s asleep or closed)`;
   };
-  /** My latest move waits for her receipt (share move and the nudges are offered then). */
-  const unreceived = () => !!g() && g()!.kind === 'friend' && g()!.turn === 'opp' && !g()!.declined && !!g()!.lastMine && g()!.acked == null && g()!.withheld?.id !== g()!.head;
+  /** My latest move waits for her receipt (share move and the nudges are offered then) — not one held for a catch-up (made
+   *  offline: my other device may have played there), nor under my claim. */
+  const unreceived = () => {
+    const x = g(), o = x && outOf(x.head);
+    return !!x && x.kind === 'friend' && x.turn === 'opp' && !x.terminal && !!x.lastMine && x.acked == null && x.withheld?.id !== x.head && !(o?.offlineAt && !o.done && !o.worker);
+  };
 
   /** DESIGN §7 clock text, from the referee's deadline (as this device sees it): mine while I am to move; hers while she
-   *  is — none until my move is known on a relay (no claim then). Whole sentences (DESIGN §0.1). */
-  const left = () => {
+   *  is — none until my move is known on a relay (no claim then). Whole sentences (DESIGN §0.1). `x`: the game as the board
+   *  shows it (this screen's own copy is read again a moment after the board's). */
+  const left = (x: Game) => {
     tick();
-    const x = g();
-    if (!x || x.kind !== 'friend' || x.terminal || !x.deadline) return x?.turn === 'opp' && !x.terminal && x.kind === 'friend' ? `Your ${x.seq <= 2 && !x.host ? 'acceptance' : 'move'} hasn’t gone out yet: ${x.oppName}’s clock starts when it does` : '';
+    // (Under her claim too, while my own count runs: a move within it beats the claim.)
+    const mineRuns = !!x.terminal?.provisional && x.turn === 'me' && x.deadline > now();
+    if (x.kind !== 'friend' || (x.terminal && !mineRuns) || !x.deadline) return x.turn === 'opp' && !x.terminal && x.kind === 'friend' && now() - x.headAt * 1000 > 3000 ? `Your ${x.seq <= 2 && !x.host ? 'acceptance' : 'move'} hasn’t gone out yet: ${x.oppName}’s clock starts when it does` : '';
     const d = x.deadline - now(), bank = Math.max(0, x.banks?.[x.turn === 'me' ? 0 : 1] ?? 0), l = d - bank;
     const has = x.turn === 'me' ? 'You have' : `${x.oppName} has`;
     if (l > 0) return `${has} ${span(l)} left` + (bank > 0 ? ` · time bank ${span(bank)}` : '');
     if (d > 0) return `${has} ${span(d)} left in the time bank`;
-    return x.turn === 'me' ? 'Your time is up' : `${x.oppName}’s time is up`;
+    // (Not under her promise of more time, said above the board.)
+    return x.turn === 'me' ? 'Your time is up' + ((x.given ?? 0) > now() ? '' : `: play before ${x.oppName} claims the win`) : `${x.oppName}’s time is up`;
   };
   const mine = () => data()?.evs ?? [];
   // The taker's game starts (its rack and the coin, in real games) once the Accept is first stored where the inviter will
@@ -791,20 +908,29 @@ function GameView(props: { id: string }) {
   const joining = () => !g()?.host && !!data()?.out.some(e => e.kind === 'join' && !e.list.some(u => e.relays[u]?.ok) && !e.worker);
   /** A "share move" link of my events she lacks (the referee's Share). */
   const shareMove = async () => { const l = await shareLink(props.id); if (l) share('Your move in Rejoinder', l); };
+  /** What of mine she lacks, as these controls call it (never "this move": the next one may lie drafted on the board). */
+  const lacks = (x: Game) => x.lastMine === 'join' ? 'acceptance' : 'last move';
   /** DESIGN §5 no-push fallback: a standalone iOS opponent gets a text-only nudge (a link would open Safari, without the
    *  installed app's identity); one with no push endpoint, or whose acks show moves reach her only on opening the app,
-   *  gets "share move" as the default after-move action. */
+   *  gets "share move" as the default after-move action — in Play's place while she is to move (NetBoard). */
   const nudge = () => {
     const x = g();
-    // Only while my last move is unacknowledged: once her device has it, there is nothing to send.
-    if (!x || !unreceived()) return null;
-    if (x.oppIos) return 'ios' as const;
-    return !x.oppEps?.length || x.oppNoPush ? 'none' as const : brokenForThem(mine()) ? 'broken' as const : null;
+    // Only while my last move is unacknowledged: once her device has it, there is nothing to send. (Nor in its first
+    // seconds: her app, open, answers in one or two.)
+    if (!x || !unreceived() || (tick(), now() - x.headAt * 1000 < 5000)) return undefined;
+    const her = x.oppName;
+    if (x.oppIos) return { label: `Remind ${her}`, note: `${her} plays from the Home Screen app: send a reminder to open it.`, go: () => share('Your turn in Rejoinder — open the app.') };
+    // (What her Accept or invite said is from before her answer to the notification prompt: only an ack of hers says.)
+    const it = lacks(x);
+    const why = !x.oppEps?.length || x.oppNoPush ? (x.oppHeard ? `${her} doesn’t get notifications here: send your ${it} as a message` : `${her} may not have notifications on yet: if your ${it} doesn’t arrive, send it as a message`) + ` — it opens straight in ${her}’s browser.`
+      : brokenForThem(mine()) ? `${her}’s notifications look broken: your moves only reach ${her} when the app is opened. Send your ${it} as a message.` : '';
+    return why ? { label: `Share ${it} with ${her}`, note: why, go: shareMove } : undefined;
   };
   return (
-    <Show when={g()} fallback={<div class="card">Loading…</div>}>
-      <a class="back muted" href="#/">‹ Games</a>
-      {/* (Shown only with something in it: a result, a claim, a warning, a nudge — :empty hides it.) */}
+    <Show when={!data.error} fallback={<div class="card"><p>Couldn’t load this game ({String(data.error?.message ?? data.error)}).</p><div class="row gap-top"><button class="primary" disabled={data.loading} onClick={() => data.refresh()}>Try again</button><a class="button" href="#/">Games</a></div></div>}>
+    <Show when={g()} fallback={<div class="card">{!data() ? 'Loading…' : <>This game isn’t on this device. <a href="#/">Back to your games</a></>}</div>}>
+      <div class="back-bar"><a class="back muted" href="#/">‹ Games</a></div>
+      {/* (Shown only with something in it: a result, a claim, a warning — :empty hides it.) */}
       <div class="card status-card">
         {/* (A friend game's names are on its scorebar: the board gets the room.) */}
         <Show when={g()!.kind === 'soak'}><h2>Delivery test</h2></Show>
@@ -815,7 +941,7 @@ function GameView(props: { id: string }) {
         </Show>
         <Show when={joining() && !g()!.declined}>
           <p class="big">Joining {g()!.oppName}’s game…</p>
-          <p class="muted">Waiting for the network.</p>
+          <p class="muted late">Waiting for the network.</p>
         </Show>
         <Show when={g()!.rolledBack && g()!.seq <= g()!.rolledBack!.seq + 1}>
           <p class="warn">Your other device played here first, so the move this device made instead was undone.</p>
@@ -831,17 +957,19 @@ function GameView(props: { id: string }) {
           {/* (Whose turn the board's scores say: the line only for an end or a claim.) */}
           <Show when={g()!.terminal}><p class="big">{resultLine(g()!)}</p></Show>
           {/* DESIGN §7: a claim stands with the opponent's concession; until then the game shows the claim, not a result. */}
-          <Show when={g()!.terminal?.provisional}><p class="muted">{g()!.turn === 'opp' ? `${g()!.oppName}’s app hasn’t confirmed yet; if a move of ${g()!.oppName}’s made in time arrives, the game goes on.` : g()!.deadline && g()!.deadline! <= (tick(), now()) ? 'Your time is up by your own count too: your app concedes the game.' : `If your time isn’t up by your own count, play on: a move made in time beats the claim.`}</p></Show>
-          <Show when={g()!.turn === 'me' && (g()!.given ?? 0) > (tick(), now())}><p class="muted">{g()!.oppName} gave you more time: {g()!.oppName}’s app won’t claim the game before {new Date(g()!.given!).toLocaleString(undefined, { weekday: 'long', hour: 'numeric', minute: '2-digit' })} — a promise, not a rule.</p></Show>
-          <Show when={g()!.turn === 'opp' && (g()!.snoozed ?? 0) > (tick(), now())}><p class="muted small">You gave {g()!.oppName} time until {new Date(g()!.snoozed!).toLocaleString(undefined, { weekday: 'long', hour: 'numeric', minute: '2-digit' })}: no claim before then.</p></Show>
+          <Show when={g()!.terminal?.provisional}><p class="muted">{g()!.turn === 'opp' ? `${g()!.oppName}’s app hasn’t confirmed yet; if a move of ${g()!.oppName}’s made in time arrives, the game goes on.` : g()!.deadline && g()!.deadline! <= (tick(), now()) ? 'Your time is up by your own count too: your app concedes the game.' : 'Your time isn’t up by your own count: play on, and your move beats the claim.'}</p></Show>
+          <Show when={g()!.turn === 'me' && (g()!.given ?? 0) > Math.max((tick(), now()), g()!.deadline)}><p class="muted">{g()!.oppName} gave you more time: {g()!.oppName}’s app won’t claim the game before {new Date(g()!.given!).toLocaleString('en', { weekday: 'long', hour: 'numeric', minute: '2-digit' })} — a promise, not a rule.</p></Show>
+          <Show when={g()!.turn === 'opp' && (g()!.snoozed ?? 0) > Math.max((tick(), now()), g()!.deadline)}><p class="muted small">You gave {g()!.oppName} time until {new Date(g()!.snoozed!).toLocaleString('en', { weekday: 'long', hour: 'numeric', minute: '2-digit' })}: no claim before then.</p></Show>
           {/* The referee says when a claim may be made (CLAIMABLE): offered as a claim, never as "time ran out". */}
           {/* (CLAIMABLE is the referee's at the time of the view; the stored deadline makes it live here: the same test.) */}
           {/* (On the whole second, as the referee judges a claim: a tap within the deadline's second would be refused.) */}
           <Show when={!g()!.terminal && g()!.turn === 'opp' && (tick(), g()!.deadline > 0 && Math.floor(now() / 1000) * 1000 > g()!.deadline && now() > (g()!.snoozed ?? 0))}>
             <div class="row gap-top">
-              <button class="primary" onClick={() => declare(g()!.id, RF.Declare.claim).catch(e => setMoveErr(e instanceof RF.RefereeError && e.status === 8 ? 'Not yet: try again in a moment.' : String((e as Error)?.message ?? e)))}>Claim the win</button>
-              <button onClick={() => giveTime(g()!.id, 3 * 864e5).catch(e => setMoveErr(String((e as Error)?.message ?? e)))}>Give {g()!.oppName} 3 more days</button>
+              <button class="primary" disabled={acting()} onClick={() => confirm(`Claim the win? ${g()!.oppName}’s time is up, and the game ends there.`) && act(() => declare(g()!.id, RF.Declare.claim), 'Not yet: try again in a moment.')}>Claim the win</button>
+              <button disabled={acting()} onClick={() => act(() => giveTime(g()!.id, 3 * 864e5))}>Give {g()!.oppName} 3 more days</button>
             </div>
+            {/* (apply.ts settleClaims) */}
+            <p class="muted small">If you do neither, your app claims the win by itself on {new Date(Math.max(g()!.deadline, g()!.snoozed ?? 0) + 7 * 864e5).toLocaleDateString('en', { weekday: 'long', day: 'numeric', month: 'long' })}.</p>
           </Show>
           <Show when={moveErr()}><p class="bad" role="alert">{moveErr()}</p></Show>
         </Show>
@@ -849,28 +977,18 @@ function GameView(props: { id: string }) {
         <Show when={data()?.refused}><p class="warn">An event in this game was refused — <a href="#/debug">Report a problem</a></p></Show>
         {/* DESIGN §6: a choice of 1 her steering doesn't make (only a modified client's) offers a report, no accusation. */}
         <Show when={(data()?.g?.check?.ones ?? 0) > 0}><p class="muted small">Something in this game’s draws didn’t check out — <a href="#/debug">Report a problem</a></p></Show>
-        <Show when={nudge()}>
-          <div class="banner gap-top">
-            <p>{{ ios: `${g()!.oppName} plays from the Home Screen app: send a reminder to open it.`,
-              none: `${g()!.oppName} doesn’t get notifications here: send your move as a message — it opens straight in ${g()!.oppName}’s browser.`,
-              broken: `${g()!.oppName}’s notifications look broken: your moves only reach ${g()!.oppName} when the app is opened. Send this one as a message.` }[nudge()!]}</p>
-            <Show when={nudge() === 'ios'} fallback={<button class="primary" onClick={shareMove}>Share move with {g()!.oppName}</button>}>
-              <button class="primary" onClick={() => share('Your turn in Rejoinder — open the app.')}>Remind {g()!.oppName}</button>
-            </Show>
-          </div>
-        </Show>
       </div>
-      <Show when={twins()?.length}>
+      <Show when={twins().length}>
         {/* DESIGN §6: the same friend accepted twice (two browsers or devices); keeping one sets the other aside with no
             result — chosen before my rack shows. */}
         <div class="card"><b>{g()!.oppName} accepted twice</b>
           <p class="muted">Probably from two browsers or devices. Keep the game {g()!.oppName} is playing in; the other is set aside and counts for nothing.</p>
           {/* Newest first: the honest case is an in-app browser, then Safari or Chrome (DESIGN §6). */}
-          <For each={[g()!, ...twins()!].sort((a, b) => b.created - a.created)}>{(x, i) => (
-            <div class="row gap-top"><span>Accepted {ago(x.created)}{i() === 0 ? ' (the newer)' : ''}{x.id === g()!.id ? ' (this one)' : ''}
-              {/* (Where, as its Accept says: an in-app browser usually has no notifications.) */}
-              <span class="muted">{x.oppIos ? ' · in an iPhone app' : x.oppFcm ? ' · in a Chrome-based browser' : x.oppEps?.length && !x.oppNoPush ? '' : ' · with no notifications there'}</span></span>
-              <button onClick={() => keepTwin(x.id)}>Keep this one</button></div>
+          <For each={[g()!, ...twins()].sort((a, b) => ((b.acceptKey?.[0] ?? 0) * 1000 || b.created) - ((a.acceptKey?.[0] ?? 0) * 1000 || a.created) || b.created - a.created)}>{(x, i) => (
+            <div class="row gap-top"><span>Accepted {ago((x.acceptKey?.[0] ?? 0) * 1000 || x.created)}{i() === 0 ? ' (the newer)' : ''}{x.id === g()!.id ? ' (this one)' : ''}
+              {/* (Where, as its Accept says — not whether it has notifications: it is signed before the prompt is answered.) */}
+              <span class="muted">{x.oppIos ? ' · in an iPhone app' : x.oppFcm ? ' · in a Chrome-based browser' : ''}</span></span>
+              <button disabled={acting()} onClick={() => keepTwin(x.id)}>Keep this one</button></div>
           )}</For>
           <Show when={moveErr()}><p class="bad">{moveErr()}</p></Show>
         </div>
@@ -885,19 +1003,19 @@ function GameView(props: { id: string }) {
           </Show>
         </Show>
       </Show>
-      <Show when={g()!.kind === 'friend' && !joining() && !g()!.declined && twins() !== undefined && !twins()!.length}>
+      <Show when={g()!.kind === 'friend' && !joining() && !g()!.declined && !twins().length}>
         {/* Under its scores, two fixed lines (the board keeps its size from turn to turn): my last move's delivery (her
             last move, NetBoard's own), the clock. */}
-        <NetBoard id={props.id} clock={left()}
+        <NetBoard id={props.id} clock={left} meanwhile={nudge()}
           delivery={delivery() ? <p class="muted small lastmove last" data-id={g()!.head}>{g()!.lastMine === 'join' ? 'Your acceptance' : 'Your last move'}: {(tick(), delivery())}</p> : undefined} />
       </Show>
       {/* Below the board (DESIGN §8: on a phone the board gets the screen): what to call her, the game's terms, walking
-          away, the iPhone note. */}
+          away. */}
       <Show when={g()!.kind === 'friend' && !g()!.declined}>
         <div class="card">
           <Show when={!nudge() && unreceived()}>
             {/* Share move is always at hand (pushes can fail unseen until acks show it). */}
-            <p class="muted small"><button class="link" onClick={shareMove}>Send this move as a message</button></p>
+            <p class="muted small"><button class="link" onClick={shareMove}>Send your {lacks(g()!)} as a message</button></p>
           </Show>
           {/* (Not on a finished game without one: notifications are over.) */}
           <Show when={!g()!.terminal || g()!.nick}><Nick g={g()!} /></Show>
@@ -905,21 +1023,17 @@ function GameView(props: { id: string }) {
           <Show when={g()!.even}><p class="muted small">Even luck: the draws are balanced.</p></Show>
           {/* Before the inviter's first move either side may walk away: a loss for that side (DESIGN §6, §7c). */}
           <Show when={!joining() && !g()!.terminal && !g()!.inviterMoved}>
-            <p class="muted small"><button class="link" onClick={() => confirm(g()!.host ? `Withdraw this game? It counts as a loss against ${g()!.oppName}.` : `Decline this game? It counts as a loss against ${g()!.oppName}.`) && declare(g()!.id, RF.Declare.abort).catch(e => setMoveErr(String((e as Error)?.message ?? e)))}>{g()!.host ? 'Withdraw the game' : 'Decline the game'}</button></p>
+            <p class="muted small"><button class="link" disabled={acting()} onClick={() => confirm(g()!.host ? `Withdraw this game? It counts as a loss against ${g()!.oppName}.` : `Decline this game? It counts as a loss against ${g()!.oppName}.`) && act(() => declare(g()!.id, RF.Declare.abort).then(() => scrollTo({ top: 0, behavior: 'smooth' })))}>{g()!.host ? 'Withdraw the game' : 'Decline the game'}</button></p>
             {/* (Its failure here too: the status card is above the board, out of sight from this button.) */}
             <Show when={moveErr()}><p class="bad" role="alert">{moveErr()}</p></Show>
           </Show>
-          <Show when={IOS && !installed() && g()!.kind === 'friend' && mine().some(e => e.kind === 'move')}>
-            {/* The installed app starts with its own storage: the recovery phrase carries the player and its games there
-                (the self-index). */}
-            <div class="banner gap-top"><p><b>Notifications on iPhone need Rejoinder on your Home Screen.</b></p>
-              <p class="muted">Add it (Share › Add to Home Screen), then open it and carry on as this player with your recovery phrase (Settings): your games come along. Until then, keep opening this game here in Safari.</p></div>
-          </Show>
         </div>
       </Show>
-      <Show when={!noPushHere(navigator.userAgent)} fallback={<div class="card"><p class="muted">Firefox for Android can’t get this app’s notifications: open the app to see {g()!.oppName}’s moves, or play in Chrome.</p></div>}>
-        <Show when={g()!.kind === 'soak' || perm() !== 'granted'}><DeviceSetup game={g()!} /></Show>
+      {/* (Not under a finished game: there are no more moves to hear of.) */}
+      <Show when={over(g()!) || !noPushHere(navigator.userAgent)} fallback={<div class="card"><p class="muted">Firefox for Android can’t get this app’s notifications: open the app to see {g()!.oppName}’s moves, or play in Chrome.</p></div>}>
+        <Show when={!over(g()!) && (g()!.kind === 'soak' || perm() !== 'granted')}><DeviceSetup game={g()!} /></Show>
       </Show>
+    </Show>
     </Show>
   );
 }
@@ -956,7 +1070,7 @@ function Rematch(props: { g: Game }) {
     <div class="card">
       <b>Play {props.g.oppName} again</b>
       {/* DESIGN §6b: the head-to-head, and the luck-adjusted record beside it. */}
-      <Show when={h2h()}>{r => <p class="muted small">You and {props.g.oppName}: {rec(r().w, r().l, r().t)}{r().adj ? ` · luck-adjusted ${rec(r().aw, r().al, r().at)}` : ''}</p>}</Show>
+      <Show when={h2h()}>{r => <p class="muted small">You and <bdi>{props.g.oppName}</bdi>: {rec(r().w, r().l, r().t)}{r().adj ? ` · luck-adjusted ${rec(r().aw, r().al, r().at)}` : ''}</p>}</Show>
       <Show when={sug()?.n}><p class="muted small">Suggested from {sug()!.n === 1 ? 'your game' : `your last ${sug()!.n} games`} with {props.g.oppName}: {sug()!.pts ? `a head start of ${Math.abs(sug()!.pts)} to ${sug()!.pts > 0 ? props.g.oppName : 'you'}` : 'no head start'}.</p></Show>
       <div class="row gap-top">
         <span>Head start</span>
@@ -994,22 +1108,28 @@ function Recovery() {
   const passkeys = typeof PublicKeyCredential !== 'undefined' && !(IOS && installed());
   const show = async () => {
     // (The player first: on a first visit it is still being made, its seed with it.)
-    const pk = await identityPk(), s = await storedSeed();
-    reWho();
-    try { setPhrase(s ? await phraseOf(s) : null); } catch (e) { setShowErr('The word list couldn’t be loaded: ' + String((e as Error)?.message ?? e)); return; }
+    let pk = '';
+    try { pk = await identityPk(); const s = await storedSeed(); reWho(); setPhrase(s ? await phraseOf(s) : null); }
+    catch (e) { setShowErr('The words couldn’t be loaded: ' + String((e as Error)?.message ?? e)); return; }
     // (phraseShown: the phrase itself was on screen — the identity can be elsewhere; phraseSeen: the banner's done.)
     await db.kv.set('phraseSeen', Date.now()); await db.kv.set('phraseShown', pk); send({ t: 'changed' });
+    // (The games' copies up now, not at the next minute's pass: the other device is looked at next.)
+    writePass().catch(() => {});
   };
   /** DESIGN §7b restore: what the phrase holds is shown before switching (its games, from the self-index on the build's
    *  relays); the old seed is kept to switch back. */
   const [backTo, setBackTo] = createSignal<string | null>(null);
   const [pending, setPending] = createSignal<{ seed: Uint8Array; sk: string; pk: string; via: 'words' | 'passkey'; found?: Awaited<ReturnType<typeof preview>> } | null>(null);
   const fp = (pk: string) => pk.slice(0, 4) + '·' + pk.slice(4, 8);
+  let lookup = 0, looking: string | null = null;
   const use = async (seed: Uint8Array, via: 'words' | 'passkey' = 'words') => {
-    setMsg('Looking for this player’s games…');
+    const n = ++lookup;
+    setPending(null); setMsg('Looking for this player’s games…');
     const { sk, pk } = await derive(seed);
-    if (pk === await identityPk()) { setPending(null); setMsg(via === 'words' ? 'Those words are this device’s player already.' : 'That passkey is this device’s player already.'); return; }
+    if (n !== lookup) return;
+    if (pk === await identityPk()) { if (n === lookup) { setPending(null); setMsg(via === 'words' ? 'Those words are this device’s player already.' : 'That passkey is this device’s player already.'); } return; }
     const found = await preview(unhex(sk)).catch(() => undefined);
+    if (n !== lookup) return;
     setPending({ seed, sk, pk, via, found });
     setMsg('');
   };
@@ -1026,6 +1146,7 @@ function Recovery() {
   const switchTo = async () => {
     const p = pending();
     if (!p) return;
+    lookup++; looking = null;
     await restore(p.seed, p.sk, await storedSeed());
     // From a passkey: that passkey holds this player now (backup state unknown from a sign-in: not claimed).
     if (p.via === 'passkey') await db.kv.set('passkey', { at: Date.now(), seed: hex(p.seed) });
@@ -1037,12 +1158,13 @@ function Recovery() {
     const had = (await db.all<Game>('games')).length;
     // (Games brought in, the Worker's mailbox is read from its start: selfindex.ts.)
     await indexSync(p.found?.read).catch(() => 0);
+    await bringName();
     const n = (await db.all<Game>('games')).length - had;
     if (p.found?.games) setMsg(`This device now plays as player ${fp(p.pk)}: ${n} game${n === 1 ? '' : 's'} brought in.`);
     // Come from an invite ("Already playing on another device?"): back to it, as this player.
     let back: string | null = null;
     try { back = sessionStorage.getItem('afterRestore'); sessionStorage.removeItem('afterRestore'); } catch { /* storage blocked */ }
-    if (back?.startsWith('#j=')) setBackTo(back);
+    setBackTo(back?.startsWith('#j=') ? back : '#/');
   };
   const prev = live(async () => { const h = await db.kv.get<string>('prevSeed'); return h ? { seed: unhex(h), pk: (await derive(unhex(h))).pk } : null; });
   /** Back to the player before the switch — only while nothing was played here since (its games are in its index). */
@@ -1057,15 +1179,23 @@ function Recovery() {
     // The games go in one transaction (a read still running stores nothing once the identity changed: selfindex.ts);
     // the index cursors of the player left go too, so restoring it again reads its records afresh — and its games'
     // confirmed intents, chats and mutes.
-    await restore(p.seed, sk, null, { stores: ['games', 'offers', 'outbox', 'events'], kv: /^(ix:|ixh:|ixSkipped:|intent:|chat:|mute:)/ });
+    await restore(p.seed, sk, null, { stores: ['games', 'offers', 'outbox', 'events'], kv: /^(ix:|ixh:|ixSkipped:|intent:|chat:|mute:|noted:|whole:)/ });
     reWho(); setPhrase(undefined); setPhraseQr(false);
     setMsg(`This device plays as player ${fp(p.pk)} again.`);
     send({ t: 'changed' });
+    // (What its other devices began meanwhile: the relays, connected already, bring only what comes from now on.)
+    indexSync().catch(() => {});
   };
   const restoreIt = async () => {
-    const s = await parsePhrase(input()).catch(() => null);
-    if (!s) { setMsg('That isn’t six words from the list — check each word.'); return; }
-    await use(s);
+    const text = input().trim().toLowerCase().replace(/\s+/g, ' ');
+    if (looking === text) return;
+    looking = text;
+    try {
+      const s = await parsePhrase(text);
+      if (!s) { lookup++; setPending(null); setMsg('That isn’t six words from the list — check each word.'); return; }
+      await use(s);
+    } catch (e) { setMsg('The words couldn’t be looked up: ' + String((e as Error)?.message ?? e)); }
+    finally { if (looking === text) looking = null; }
   };
   // Loaded before the tap (iOS drops the user gesture across awaits: credentials.create must be the click's first await).
   const [who, { refetch: reWho }] = createResource(async () => { const pk = await identityPk(); return { seed: await storedSeed(), pk }; });
@@ -1076,20 +1206,22 @@ function Recovery() {
       // (A first visit makes its player at load: read again, then the next tap saves.)
       if (!w?.seed) { reWho(); setPkMsg('One moment — try again.'); return; }
       const st = await savePasskey(w.seed, localStorage.getItem('name')?.trim() || DEFAULT_NAME, w.pk.slice(0, 8));
+      writePass().catch(() => {});
       setPkMsg(st.backedUp ? 'Saved to a passkey, backed up by your password manager.' : 'Saved to a passkey on this device only: keep the six words too.');
     } catch (e) { setPkMsg('No passkey was saved' + ((e as Error)?.name === 'NotAllowedError' ? '.' : ': ' + String((e as Error)?.message ?? e))); }
     send({ t: 'changed' });
   };
   const fromPasskey = async () => {
-    try { await use(await seedFromPasskey(), 'passkey'); }
+    try { const s = await seedFromPasskey(); looking = null; await use(s, 'passkey'); }
     catch (e) { setMsg((e as Error)?.name === 'NotAllowedError' ? 'No passkey was chosen.' : String((e as Error)?.message ?? e)); }
   };
   return (
     <div class="card">
       <b>Recovery phrase</b>
       <p class="muted">Six words that are your player: write them down and keep them safe. With them you can carry on from another phone or browser{forgot() ? ' (without your games: you asked to be forgotten)' : ''}. Anyone who has them can play as you{OFFICIAL_HOST ? ` — only ever enter them at ${OFFICIAL_HOST}` : ': never type them into another site'}.</p>
-      <Show when={phrase() !== undefined} fallback={<><button onClick={show}>Show recovery phrase</button><Show when={showErr()}><p class="bad">{showErr()}</p></Show></>}>
+      <Show when={phrase() !== undefined} fallback={<><button onClick={show}>{empty() ? 'Show this device’s own phrase' : 'Show recovery phrase'}</button><Show when={showErr()}><p class="bad">{showErr()}</p></Show></>}>
         <Show when={phrase()}><ol class="phrase">{phrase()!.map(w => <li>{w}</li>)}</ol>
+          <p><button onClick={() => { const text = phrase()!.join(' '), p = () => window.prompt('Copy the six words:', text); navigator.clipboard ? navigator.clipboard.writeText(text).then(() => sayToast('Copied — paste the words where you carry on.'), p) : p(); }}>Copy the words</button></p>
           {/* DESIGN §7b device transfer: the six words as a QR code (plain text, no link — a URL would sit in browser
               history), for this player's other device to scan. */}
           <Show when={phraseQr()} fallback={<button class="link" onClick={() => setPhraseQr(true)}>Show as a QR code for your other device</button>}>
@@ -1108,16 +1240,19 @@ function Recovery() {
         </div>
       </Show>
       {/* (Switching would strand this device's games: said, not hidden.) */}
-      <Show when={empty() === false && !inApp}><p class="muted small gap-top">To carry on as a player from another device, use another browser or a private window: this one already holds games or invites of its own.</p></Show>
+      <Show when={empty() === false && !inApp && !msg()}><p class="muted small gap-top">To carry on as a player from another device, use another browser: this one already holds games or invites of its own.</p></Show>
       {/* Not inside an in-app browser: a player restored there would be stranded in its storage. */}
       <Show when={empty() && !inApp}>
-        <details class="gap-top"><summary>Carry on as a player from another device</summary>
+        <details class="gap-top" open={hash() === '#/settings/restore' || (IOS && installed())}><summary>Carry on as a player from another device</summary>
+          <p class="muted">The six words are on the other device: there, open Settings › Show recovery phrase. Then enter them here.</p>
           <Show when={passkeys}><div class="row gap-top"><button class="primary" onClick={fromPasskey}>Continue with passkey</button></div></Show>
           <datalist id="eff" />
-          <input class="wide gap-top" list="eff" placeholder="or the six words" autocomplete="off" autocapitalize="none" value={input()}
-            onInput={e => { setInput(e.currentTarget.value); fillList(e.currentTarget.value, list() ?? []); }} />
-          <div class="row gap-top"><button onClick={restoreIt}>Use these words</button>
-            <Show when={'BarcodeDetector' in window}><button onClick={() => setScanning(s => !s)}>{scanning() ? 'Stop scanning' : 'Scan the QR code'}</button></Show></div>
+          <form onSubmit={e => { e.preventDefault(); (document.activeElement as HTMLElement | null)?.blur(); restoreIt(); }}>
+            <input class="wide gap-top" list="eff" placeholder={passkeys ? 'or the six words' : 'The six words'} autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck={false} value={input()}
+              onInput={e => { setInput(e.currentTarget.value); fillList(e.currentTarget.value, list() ?? []); }} />
+            <div class="row gap-top"><button type="submit">Use these words</button>
+              <Show when={'BarcodeDetector' in window}><button type="button" onClick={() => setScanning(s => !s)}>{scanning() ? 'Stop scanning' : 'Scan the QR code'}</button></Show></div>
+          </form>
           <Show when={scanning()}><Scanner onText={t => { setScanning(false); setInput(t.trim()); restoreIt(); }} /></Show>
           <Show when={pending()}>
             <div class="banner gap-top">
@@ -1129,7 +1264,7 @@ function Recovery() {
       </Show>
       {/* Outside the restore block: a switch that brings games in makes the device non-empty, which hides it. */}
       <Show when={msg()}><p class="muted restore-msg">{msg()}</p></Show>
-      <Show when={backTo()}>{h => <p><a class="button primary" href={h()}>Back to the invite</a></p>}</Show>
+      <Show when={backTo()}>{h => <p><a class="button primary" href={h()}>{h() === '#/' ? 'Go to your games' : 'Back to the invite'}</a></p>}</Show>
       <Show when={prev() && !pending() && !played()}><p class="muted small">Played as player {fp(prev()!.pk)} before: <button class="link" onClick={switchBack}>switch back</button></p></Show>
     </div>
   );
@@ -1147,6 +1282,7 @@ function Scanner(props: { onText: (t: string) => void }) {
       // (Stopped while the permission prompt was up: the camera goes off at once.)
       if (stop) { stream.getTracks().forEach(t => t.stop()); return; }
       video.srcObject = stream; await video.play();
+      video.scrollIntoView({ block: 'center' });
       const det = new (window as unknown as { BarcodeDetector: new (o: { formats: string[] }) => { detect(v: HTMLVideoElement): Promise<{ rawValue: string }[]> } }).BarcodeDetector({ formats: ['qr_code'] });
       while (!stop) {
         const codes = await det.detect(video).catch(() => []);
@@ -1164,7 +1300,7 @@ function fillList(text: string, all: string[]) {
   if (!dl) return;
   const parts = text.toLowerCase().split(/\s+/);
   const last = parts.pop() ?? '', head = parts.join(' ');
-  dl.replaceChildren(...(last ? all.filter(w => w.startsWith(last)).slice(0, 20) : []).map(w => { const o = document.createElement('option'); o.value = (head ? head + ' ' : '') + w; return o; }));
+  dl.replaceChildren(...(last && !all.includes(last) ? all.filter(w => w.startsWith(last)).slice(0, 20) : []).map(w => { const o = document.createElement('option'); o.value = (head ? head + ' ' : '') + w; return o; }));
 }
 
 /** DESIGN §8: one screen for players who know Crossplay. */
@@ -1173,7 +1309,8 @@ function Crossplay() {
     <div class="card">
       <h2>Coming from Crossplay?</h2>
       <p><b>The same:</b> the 100 tiles and their values; tiles left on a rack cost nothing.</p>
-      <p><b>Different:</b> the board (its bonus squares sit elsewhere); the word list (an open list, not NWL); when the bag empties, both players finish the round and get one last turn each (so the second player moves last and nobody gets an extra turn); after five turns in a row without points, the player to move may end the game with the scores standing; “even luck”, on unless you turn it off, balances the draws between the two players; a move is played with a second tap on Play, so a slip costs nothing.</p>
+      <p><b>Different:</b> the board (its bonus squares sit elsewhere); the word list (an open list, not NWL); when the bag empties, both players finish the round and get one last turn each (so the second player moves last and nobody gets an extra turn); after five turns in a row without points, the player to move may end the game with the scores standing; “even luck”, on unless you turn it off, balances the draws between the two players; a move is played with a second confirming tap, so a slip costs nothing.</p>
+      <p><b>On the board:</b> double-tap or pinch to zoom in, and try words while you wait for your opponent’s move.</p>
       <p class="muted small">Rejoinder is not affiliated with The New York Times or Crossplay.</p>
       <p><a href="#/">Back to your games</a></p>
     </div>
@@ -1196,6 +1333,44 @@ function Settings() {
     // (My moves in friend games are on the relays whether or not my phrase was ever shown.)
     friends: (await db.all<Game>('games')).some(g => g.kind === 'friend'),
   }));
+  const [testMsg, setTestMsg] = createSignal('');
+  const [testing, setTesting] = createSignal(false);
+  const sendTest = async () => {
+    setTestMsg('');
+    try {
+      // (Not "Testing…" yet: a prompt left unanswered — Android's, Chrome's quiet one — would keep the button off for good.)
+      const p = perm() === 'default' ? await askNotifications() : perm();
+      if (p !== 'granted') { setTestMsg(p === 'denied' ? blockedText() : 'Allow notifications to test them.'); return; }
+      if (!('serviceWorker' in navigator)) { setTestMsg('This browser can’t show notifications here.'); return; }
+      setTesting(true);
+      const reg = await Promise.race([navigator.serviceWorker.ready, sleep(5000).then(() => undefined)]);
+      const sw = reg?.active;
+      if (!sw) { setTestMsg('Rejoinder is still setting up on this device: reload the page, then try again.'); return; }
+      const timed = await Promise.race([
+        // (Shown by the worker, as a move's is: it holds the images — Chrome waits for them up to 90 s where the site stalls.)
+        new Promise<boolean>((res, rej) => {
+          const c = new MessageChannel();
+          c.port1.onmessage = e => e.data === 'ok' ? res(false) : rej(new Error(e.data));
+          sw.postMessage({ t: 'test' }, [c.port2]);
+        }),
+        sleep(5000).then(() => true),
+      ]);
+      if (timed) { setTestMsg('No notification appeared: check Rejoinder or your browser under this device’s notification settings.'); return; }
+      const registered = async () => {
+        const [r, sub] = await Promise.all([db.kv.get<RegState>('reg'), reg!.pushManager?.getSubscription().catch(() => null)]);
+        return !!r?.ok && !!sub && (!r.key || r.key.startsWith(`${PUSH.base}|${sub.endpoint}|`));
+      };
+      const shown = '“A practice move arrived.” was shown here';
+      if (!(await registered())) setTestMsg(shown + '. Checking that real moves can reach this device…');
+      // (While a registration is under way, and a second more: between its two locks, a moment has neither.)
+      for (let i = 0, idle = 0; i < 240 && idle < 4 && !(await registered()); i++) { idle = await registering() ? 0 : idle + 1; await sleep(250); }
+      setTestMsg(await registered() ? shown + '. Didn’t see it? Check Rejoinder or your browser under this device’s notification settings.'
+        : PUSH.worker && await db.kv.get(WORKER_FORGOT) && !(await underWay()) ? shown + '. After “Forget me”, real moves can reach this device again once you invite a friend or accept an invite.'
+        : await noSubscription() ? shown + ', but this browser didn’t let the app subscribe: real moves reach you when you open Rejoinder.'
+        : shown + ', but the notification service hasn’t confirmed this device yet: real moves may only reach you when you open Rejoinder.');
+    } catch (e) { setTestMsg('Couldn’t show a notification: ' + String((e as Error)?.message ?? e)); }
+    finally { setTesting(false); }
+  };
   return (
     <>
       {/* No player is made in an in-app browser (DESIGN §6), so no phrase to keep there. */}
@@ -1209,6 +1384,11 @@ function Settings() {
       <Show when={NETWORK}><div class="card">
         <b>Notifications</b>
         <label class="check"><input type="checkbox" checked={!s()?.quietOff} onChange={e => (e.currentTarget.checked ? db.del('kv', 'quietHours') : db.kv.set('quietHours', null)).then(() => send({ t: 'changed' }))} /> Silent between {QUIET_HOURS[0]}:00 and {QUIET_HOURS[1]}:00 (reminders come earlier instead)</label>
+        <Show when={'Notification' in window && !noPushHere(navigator.userAgent)}>
+          <div class="row gap-top"><button disabled={testing()} onClick={sendTest}>{testing() ? 'Testing…' : 'Send a test notification'}</button></div>
+          {/* (The live region there before its text: one inserted with it isn't read out.) */}
+          <div role="status"><Show when={testMsg()}><p class="muted small">{testMsg()}</p></Show></div>
+        </Show>
         <Show when={DESKTOP}><p class="muted small">{DESKTOP_PUSH}</p></Show>
       </div></Show>
       {/* (Only a player with something to forget: copies of its games — its phrase shown or saved —, its moves in friend
@@ -1231,7 +1411,7 @@ function Forget(props: { exported: boolean; friends: boolean }) {
     try {
       // (Games in progress keep their notifications: forgetAtWorker registers this device again, afresh.)
       const r = await forgetRecords();
-      const records = r.exported ? `${r.done ? `Deletion asked of ${r.relays} relay${r.relays === 1 ? '' : 's'}` : `Only ${r.relays} of ${r.of} relays took the deletion so far: it’s asked again while Rejoinder is open`} for ${r.records} record${r.records === 1 ? '' : 's'}; no copies will be written again.` : '';
+      const records = r.exported ? `Deletion of ${r.records} record${r.records === 1 ? '' : 's'} ${r.done ? `asked of ${r.relays} relay${r.relays === 1 ? '' : 's'}` : `taken by ${r.relays} of ${r.of} relays so far: the others are asked again while Rejoinder is open`}; no copies will be written again.` : '';
       const moves = r.games ? ` Deletion asked of their relays for your moves in ${r.games} finished game${r.games === 1 ? '' : 's'}.` : '';
       const waiting = r.waiting ? ` Your moves in ${r.waiting} game${r.waiting === 1 ? '' : 's'} are kept for now — your opponent is still playing or hasn’t seen the end, or not enough relays took the request yet — and asked again while Rejoinder is open.` : '';
       const worker = r.worker === undefined ? '' : r.worker ? ' What Rejoinder’s notification service kept for you is deleted.' : ' Rejoinder’s notification service didn’t answer: it’s asked again while Rejoinder is open.';
@@ -1245,7 +1425,7 @@ function Forget(props: { exported: boolean; friends: boolean }) {
       <b>Forget me</b>
       <Show when={props.exported}><p class="muted">Your other devices and a restore by phrase find your games through copies kept on the relays. This deletes them and stops writing new ones.</p></Show>
       <Show when={props.friends}><p class="muted">{props.exported ? 'It also asks' : 'This asks'} the relays to delete your moves in finished games (each relay decides whether to honour the requests). A game in progress keeps your moves until it ends and your opponent has seen the end (they still need them); they’re deleted then while Rejoinder is open.</p></Show>
-      <Show when={PUSH.worker}><p class="muted">{props.exported || props.friends ? 'It also deletes' : 'This deletes'} what Rejoinder’s notification service keeps for you: your notification topics and the moves waiting there. Games in progress go on notifying you.</p></Show>
+      <Show when={PUSH.worker}><p class="muted">{props.exported || props.friends ? 'It also deletes' : 'This deletes'} what Rejoinder’s notification service keeps for you: your push address, notification topics and the moves waiting there. Games in progress go on notifying you: for that it keeps the address and topics.</p></Show>
       <Show when={!props.exported}><p class="muted">No copies of your games will be kept for other devices afterwards, even if you set one up later.</p></Show>
       <p class="muted">Nothing on this device is deleted.</p>
       <div class="row"><button onClick={forget}>Forget me</button></div>
@@ -1265,7 +1445,8 @@ function Debug() {
     mailReg: PUSH.worker ? await db.kv.get<RegState>('mailReg') : undefined,
     mailAt: PUSH.worker ? await db.kv.get<number>('mailAt') : undefined,
     persisted: await navigator.storage?.persisted?.(),
-    sub: NETWORK && !!(await (await navigator.serviceWorker?.getRegistration('/'))?.pushManager?.getSubscription()),
+    // (Firefox with its push service off throws: the report mustn't go blank with it.)
+    sub: NETWORK && !!(await (await navigator.serviceWorker?.getRegistration('/'))?.pushManager?.getSubscription().catch(() => null)),
     quietOff: (await db.kv.get<[number, number] | null>('quietHours')) === null,
   }));
   const [game, setGame] = createSignal('');
@@ -1277,7 +1458,7 @@ function Debug() {
   };
   const relays = () => { tick(); return pool?.status() ?? []; };
   return (
-    <Show when={d()}>
+    <Show when={d()} fallback={<Show when={d.error}><div class="card">Couldn’t read this device’s log ({String(d.error?.message ?? d.error)}).</div></Show>}>
       <div class="card">
         <b>Report a problem</b>
         <p class="muted">Copy this report and send it to whoever looks after your Rejoinder (for now, Davis) with a line on what happened. It holds this device's recent log (no keys, no chat), encrypted so that only the people looking after Rejoinder can read it.</p>
@@ -1346,9 +1527,10 @@ function Debug() {
       </Show>
       <div class="card">
         <b>{NETWORK ? 'Delivery log' : 'Log'}</b>{' '}
-        <select onChange={e => setGame(e.currentTarget.value)}>
+        <select aria-label="Game" onChange={e => setGame(e.currentTarget.value)}>
           <option value="">all games</option>
-          <For each={d()!.games}>{g => <option value={g.id}>{g.oppName}</option>}</For>
+          {/* (Made anew at every re-read: the one chosen says so, or the list would show “all games” over one game’s rows.) */}
+          <For each={d()!.games}>{g => <option value={g.id} selected={g.id === game()}>{g.oppName}</option>}</For>
         </select>
         <table><tbody>
           <For each={d()!.log.filter(l => !game() || l.game === game())}>{l => (

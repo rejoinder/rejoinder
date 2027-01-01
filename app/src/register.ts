@@ -196,7 +196,9 @@ export async function registerMailbox(force = false): Promise<RegState | null> {
   return navigator.locks.request('register', () => post(null, force));
 }
 
-const sameKey = (a: ArrayBuffer | null | undefined, b: Uint8Array) => !!a && b64url(new Uint8Array(a)) === b64url(b);
+/** Whether a subscription is for the push service's key: `b`, this build's — or untold: Firefox for Android's never say theirs
+ *  (Fenix's WebPushEngineIntegration.kt, read 2026-12-27), and only the Worker's was ever used there (config.ts noPushHere). */
+const sameKey = (a: ArrayBuffer | null, b: Uint8Array) => !a || b64url(new Uint8Array(a)) === b64url(b);
 
 /** How long a registration waits for the browser's push subscription before going on without it — a fresh Chrome
  *  profile's first took 24 s to over 30; a push service that never answers (a network that blocks it) never does: at the

@@ -83,8 +83,9 @@ export function reminder(g: Game, tc: Tc, q: [number, number] | null = null, t =
   if (g.kind !== 'friend' || g.declined || g.turn !== 'me' || !g.deadline || !tc.limit) return null;
   const bank = Math.max(0, g.banks?.[0] ?? 0);
   const bankEnd = g.deadline, limitEnd = bankEnd - bank;
+  const given = (g.given ?? 0) > bankEnd ? g.given! : 0;
   // A reminder that shown (or fired) for a deadline isn't repeated: the next boundary's is scheduled.
-  for (const [end, span, isBank] of [[limitEnd, tc.limit, false], [bankEnd, bank, true]] as const) {
+  for (const [end, span, isBank] of [[limitEnd, tc.limit, false], [bankEnd, bank, true], [given, 2 * 864e5, false]] as const) {
     if (end <= (g.reminded ?? 0) || (isBank && span <= 0)) continue;
     const at = beforeQuiet(end - lead(span), q, t);
     if (at > t - SLACK) return { at, end, bank: isBank };
@@ -96,6 +97,11 @@ export const oppDeadline = (g: Pick<Game, 'turn' | 'deadline'>) => g.turn === 'o
 
 /** `cancel`: a finished game's message, taken back (the Worker's silent cancel) or fired at once (ntfy has none). */
 interface Want { target: number; body: string; end?: number; bank?: boolean; cancel?: true }
+
+/** What her Accept says of her device is from before she answered the notification prompt: until an ack of hers says, it may
+ *  show pushes (the Worker sends a backstop to Chrome's push service only: worker/src/hub.ts alarm). (Not an inviter's: hers
+ *  come to the invite's link topic until then, where no re-park of hers would replace a message of mine.) */
+const unheard = (g: Game) => PUSH.worker && g.host && !g.oppHeard && g.oppEps?.[0]?.[0] === PUSH.base;
 
 /** What this device wants parked for `g`. The +2 h backstop of her message is parked by the mover once the move is on
  *  relays (DESIGN §5: off the move's critical path) and retried while she hasn't acked it — the receiver re-parks that
@@ -127,7 +133,7 @@ async function wanted(g: Game, tc: Tc): Promise<{ me?: Want; opp?: Want }> {
     // The backstop only for Chrome's push service (DESIGN §5; elsewhere a re-push only duplicates), only after the move
     // is published (on relays, or in her mailbox at the Worker), and only until she acks it.
     // (Never for a move withheld here: it mustn't reach her.)
-    if (g.acked || !g.oppFcm || g.withheld?.id === g.head) return { me };
+    if (g.acked || !(g.oppFcm || unheard(g)) || g.withheld?.id === g.head) return { me };
     const ob = await db.get<{ done?: number; worker?: string }>('outbox', g.head);
     if (ob && !ob.done && !ob.worker) return { me };
     const own = await db.get<{ ev: string; ack?: unknown; push?: PushState }>('events', g.head);
@@ -154,6 +160,10 @@ function covered(prev: Park | undefined, want: Want, at: number, t: number, far:
   return (at === t + far && prev.at > t + far - 864e5) || (prev.at < t && want.target <= t);
 }
 
+/** A pass skipped as another of this worker's held the lock (pushes overlap: sw.ts handlePush): the one holding it may have
+ *  read the games before the move the skipped one was for, so it makes another. */
+let skipped = false;
+
 /** Parks every message whose wanted state differs from this device's last park of it. `ifAvailable`: skip if another
  *  context is parking (service-worker runs — never block a run behind a page suspended mid-request); `wait: false`: a
  *  re-park not yet due is left for a later pass (the worker's first pass after an apply: its catch-up mustn't wait ~5 s
@@ -163,8 +173,9 @@ export async function parkAll(o: { ifAvailable?: boolean; wait?: boolean } = {})
   // worker (a setTimeout there may never fire once the event ends: iOS, Doze), a timer in a page.
   let later = 0;
   await navigator.locks.request('timers', { ifAvailable: !!o.ifAvailable }, async lock => {
-    if (!lock) return;
-    for (const g of await db.all<Game>('games')) {
+    if (!lock) { skipped = true; return; }
+    skipped = false;
+    for (const g of await db.all<Game>('games')) try {
       const w = await wanted(g, await timeControl(g));
       for (const who of ['me', 'opp'] as const) {
         const want = w[who];
@@ -172,7 +183,7 @@ export async function parkAll(o: { ifAvailable?: boolean; wait?: boolean } = {})
         // The player's own advertised endpoints, in order (DESIGN §5: the first, deterministic; the next only on error) —
         // none that is a mailbox only (an alarm there reaches no device of this one), except to take a finished game's
         // message back (my other devices share the topic).
-        const eps = who === 'me' ? (g.myTopic && (want.cancel || !(await mailboxOnly())) ? await myEndpoints() : []) : want.cancel || !g.oppNoPush ? g.oppEps ?? [] : [];
+        const eps = who === 'me' ? (g.myTopic && (want.cancel || !(await mailboxOnly())) ? await myEndpoints() : []) : want.cancel || !g.oppNoPush || unheard(g) ? g.oppEps ?? [] : [];
         const prev = g.parks?.[who];
         // Where the message lives: its park's endpoint (a record without its topic: the topic its host has now).
         const was: Ep | undefined = prev ? (prev.topic ? [prev.u, prev.topic] : eps.find(e => e[0] === prev.u)) : undefined;
@@ -225,7 +236,8 @@ export async function parkAll(o: { ifAvailable?: boolean; wait?: boolean } = {})
         }
         await db.log({ game: g.id, ev: 'timer', kind: who === 'me' ? 'mine' : 'theirs', to: new URL(used[0]).host, status, msg: `for ${new Date(at).toISOString()}${SLOT.test(want.body) ? '' : ' (backstop)'}${moved === undefined ? '' : `, its old copy taken back (${moved})`}` });
       }
-    }
+    } catch { /* (A game this build can't read — a later protocol version's, after a rollback: the others keep their messages.) */ }
+    if (skipped) later ||= 1;
   });
   if (later > 0 && o.wait !== false) {
     if (!('document' in globalThis)) { await new Promise(r => setTimeout(r, later + 50)); await parkAll(o); }

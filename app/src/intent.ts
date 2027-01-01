@@ -1,5 +1,5 @@
 // The confirmed move (DESIGN §6b): the confirm tap stores the move unsigned before even luck's bit is worked out (up to
-// ~10 s on a cold engine), so a page swiped away in the wait doesn't lose it. The page holds a Web Lock named for the
+// 2 s), so a page swiped away in the wait doesn't lose it. The page holds a Web Lock named for the
 // intent from storing it until it has signed; its service worker waits on that lock — released the moment the page dies
 // (a swipe, a crash) or finishes — and signs whatever is still there with a plain draw (a page frozen with the lock: after
 // INTENT_WAIT). Any later open completes a leftover nobody holds while the game hasn't moved on. Whoever signs does so
@@ -19,8 +19,8 @@ export interface Intent { game: string; head: string; seq: number; move: RF.Move
 export const intentKey = (game: string) => 'intent:' + game;
 /** The Web Lock its page holds until it has signed (or given up). */
 export const intentLock = (it: Pick<Intent, 'game' | 'at'>) => `intent:${it.game}:${it.at}`;
-/** A frozen page keeps its lock: the worker signs after this (the page's own wait ends by ~10 s: NetBoard choose). */
-export const INTENT_WAIT = 11_000;
+/** A frozen page keeps its lock: the worker signs after this (the page's own wait ends by 2 s: NetBoard choose). */
+export const INTENT_WAIT = 4_000;
 /** How long a signer looks for my other device's move first (an identity that can be elsewhere: keys.ts exported). */
 const LOOK = 4000;
 
@@ -29,11 +29,12 @@ const LOOK = 4000;
 export async function withIntent<T>(g: Pick<Game, 'id' | 'head' | 'seq'>, move: RF.Move, sign: (it: Intent) => Promise<T>): Promise<T> {
   const it: Intent = { game: g.id, head: g.head, seq: g.seq, move, at: Date.now() };
   return navigator.locks.request(intentLock(it), async () => {
-    await db.kv.set(intentKey(it.game), it, true);
-    // (At once to the worker controlling this page — a page swiped away a moment later may not get another tick.)
+    // (Posted before the disk flush, while this lock still holds the worker back: a page closed right after the write
+    // commits still wakes it.)
     const msg = { t: 'intent', game: it.game, at: it.at };
     if (navigator.serviceWorker?.controller) navigator.serviceWorker.controller.postMessage(msg);
     else navigator.serviceWorker?.ready.then(r => r.active?.postMessage(msg)).catch(() => {});
+    await db.kv.set(intentKey(it.game), it, true);
     try { return await sign(it); }
     catch (e) { await dropIntent(it).catch(() => {}); throw e; }
   });
@@ -73,6 +74,8 @@ export async function completeIntent(game: string, by: 'worker' | 'open', at?: n
     const g0 = globalThis.navigator?.onLine === false ? undefined : await db.get<Game>('games', game);
     held = !(g0 && await Promise.race([fetchedWhole(g0).catch(() => false), sleep(LOOK).then(() => false)])) && globalThis.navigator?.onLine === false;
   }
+  const pre = await db.get<Game>('games', game);
+  const needWords = !!pre?.state && !over(pre) && !pre.declined && pre.head === first.head;
   const done = (await withGame<'signed' | 'held' | false>(game, async g => {
     const it = await db.kv.get<Intent>(intentKey(game));
     if (!it || it.at !== first.at) return null;
@@ -96,7 +99,7 @@ export async function completeIntent(game: string, by: 'worker' | 'open', at?: n
       out: [{ ...makeEntry(next, step.event, 'move', { seq: g.seq }), ...(held ? { offlineAt: Date.now() } : {}) }],
       log: { ev: even ? 'steer' : 'intent', seq: g.seq, hash: step.event.id, msg: `${even ? 'plain draw: ' : ''}signed by ${by === 'worker' ? 'the service worker' : 'a later open'} ${Math.round((Date.now() - it.at) / 1000)} s after the confirm${held ? ', held for a catch-up' : ''}` },
     };
-  })) ?? false;
+  }, needWords)) ?? false;
   if (done) await closeNotifications(game).catch(() => {});
   return done;
 }
@@ -106,6 +109,20 @@ export async function completeIntent(game: string, by: 'worker' | 'open', at?: n
 export async function closeNotifications(game: string): Promise<void> {
   const own = (globalThis as { registration?: ServiceWorkerRegistration }).registration;
   for (const r of own ? [own] : await navigator.serviceWorker?.getRegistrations() ?? []) for (const n of await r.getNotifications({ tag: 'g:' + game })) n.close();
+}
+
+/** "Your turn" notifications whose game's turn has moved on (another of my devices played; a late copy of an old move)
+ *  closed — never any other kind ("ran out of time", a status). */
+export async function closeStale(): Promise<void> {
+  const own = (globalThis as { registration?: ServiceWorkerRegistration }).registration;
+  const shown = (await Promise.all((own ? [own] : await navigator.serviceWorker?.getRegistrations() ?? []).map(r => r.getNotifications()))).flat();
+  if (!shown.length) return;
+  // (The games read after them: a move is stored before its notification shows.)
+  const games = await db.all<Game>('games');
+  for (const n of shown) {
+    const d = n.data as { game?: string; kind?: string } | null, g = games.find(x => x.id === d?.game);
+    if (d?.kind === 'turn' && g?.kind === 'friend' && g.turn !== 'me') n.close();
+  }
 }
 
 /** A page open: every intent no page holds (its page died before signing, and its worker didn't), completed or dropped. */

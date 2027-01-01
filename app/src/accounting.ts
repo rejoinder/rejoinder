@@ -41,7 +41,7 @@ export class Accounting {
   private call(op: number, input: Uint8Array): Uint8Array {
     try { return this.raw(this.load(), op, input); }
     catch (e) {
-      if (e instanceof WebAssembly.RuntimeError) this.ex = null;
+      if (!(e instanceof AccountingError)) this.ex = null;
       throw e;
     }
   }

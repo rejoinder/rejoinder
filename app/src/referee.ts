@@ -2,7 +2,7 @@
 // its loader (crates/referee/js) the same way in pages and the service worker; games run on its game ops (apply.ts).
 import * as R from '../../crates/referee/js/referee.ts';
 import PROTOCOLS from './protocols.json';
-import { random, hex, unhex, b64, unb64url } from './util';
+import { random, hex, unhex, b64, unb64url, pinned } from './util';
 import { REPORT_KEY } from './config';
 
 /** The current referee build (`/e/<sha256>/referee.wasm`), set at build time (scripts/dev.sh, scripts/build.sh). Games
@@ -25,11 +25,7 @@ export function referee(hash = CURRENT): Promise<R.Referee> {
 
 async function load(hash: string): Promise<R.Referee> {
   if (!hash) throw new Error('no referee build configured');
-  const url = hash === CURRENT ? URL_ : `/e/${hash}/referee.wasm`;
-  // Cache Storage first (a service worker's own fetches skip its fetch handler; a push in Doze may get no network).
-  const res = (typeof caches !== 'undefined' && await caches.match(url, { ignoreVary: true })) || await fetch(url);
-  if (!res.ok) throw new Error('referee fetch ' + res.status);
-  return R.Referee.fromBytes(await res.arrayBuffer(), hash);
+  return R.Referee.fromBytes(await pinned(`${hash}/referee.wasm`, 'e') as Uint8Array<ArrayBuffer>, hash);
 }
 
 /** The module of a game's protocol version (DESIGN §4): pinned versions by the manifest every build ships

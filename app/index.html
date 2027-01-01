@@ -1,11 +1,15 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" translate="no">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="text-scale" content="scale">
   <!--CSP-->
   <meta name="referrer" content="no-referrer">
   <meta name="theme-color" content="#11171c">
+  <!-- (Not to be translated: Chrome’s Translate replaces the page’s text nodes, and the scores, the status and the last
+       move would stand still from then on.) -->
+  <meta name="google" content="notranslate">
   <title>Rejoinder</title>
   <meta name="description" content="A free word game for two: play a friend by link, the bots or the daily puzzle. No account, no ads.">
   <!-- Static Open Graph tags (DESIGN §5: an invite's fragment never reaches a link preview's crawler); vite.config.ts makes
@@ -24,7 +28,7 @@
   <link rel="apple-touch-icon" href="/icon-192.png">
 </head>
 <body>
-  <div id="root"></div>
+  <div id="root"><main><p class="card late">Opening Rejoinder… If this takes long, reload the page.</p></main></div>
   <script type="module" src="/src/main.tsx"></script>
 </body>
 </html>

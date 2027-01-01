@@ -14,13 +14,13 @@ import { chatText } from './chat';
 import { offerTerms, acceptTerms, notePayload, readOfferTerms, gameFrom, cleanName, outcome, over, leveled, NAME_MAX, type Game, type Offer } from './model';
 import { parkAll } from './timers';
 import { registerMailbox } from './register';
-import { BUILD_RELAYS, BUILD, TC, KIND, PUSH, type RelayRef, type Tc, type Ep } from './config';
+import { BUILD_RELAYS, TC, KIND, PUSH, type RelayRef, type Tc, type Ep } from './config';
 import { standardRuleset, evenLuck, buildLex, LEXICON, shaOf } from './rules';
 import { relaysOf, listHash, triples, type RelayTriple } from './outbox';
 import type { Lex, Acc } from './engineWorker';
 import { ACCOUNTING, accountingPath, steerInput, luckInput, checkInput, type Check } from './accounting';
-import { call as engine, isWarm, allGames } from './engine';
-import { b64, unb64, b64url, unb64url, random, hex, unhex, sameBytes, pinnedPath } from './util';
+import { call as engine, allGames } from './engine';
+import { b64, unb64, b64url, unb64url, random, hex, unhex, sameBytes, pinnedPath, offline } from './util';
 import { referee, refereeFor, sign, encrypt, decrypt, linkId, linkKeys, type NostrEvent } from './referee';
 import { Relay } from './relay';
 
@@ -250,6 +250,34 @@ async function readInvite(offer: Uint8Array, carried?: Uint8Array): Promise<Invi
   };
 }
 
+/** Extracts the Offer bytes from a game state blob (version ‖ me ‖ lp(Offer) in crates/referee game.rs). */
+function offerFromState(state: Uint8Array): Uint8Array | null {
+  try {
+    const rd = new RF.R(state);
+    rd.varint();
+    rd.u8();
+    return rd.bytes();
+  } catch { return null; }
+}
+
+/** Local lookup for `#j=<s...>`: matches a short link's 16-byte `k` or a self-contained Offer against every game in
+ *  IDB (both seats, existing and restored games, offline too) without hitting relays. Prefers non-declined games. */
+export async function findGameByInvite(s: string): Promise<string | null> {
+  let b: Uint8Array;
+  try { b = unb64url(s); } catch { return null; }
+  const r = await referee();
+  let k: Uint8Array;
+  try { k = b.length === 16 ? b : linkId(r, b); } catch { return null; }
+  const matches: Game[] = [];
+  for (const g of await db.all<Game>('games')) {
+    if (!g.state) continue;
+    const offer = offerFromState(g.state);
+    if (offer && sameBytes(linkId(r, offer), k)) matches.push(g);
+  }
+  matches.sort((a, b) => Number(!!a.declined) - Number(!!b.declined) || Number(!!b.shown) - Number(!!a.shown) || b.updated - a.updated);
+  return matches[0]?.id ?? null;
+}
+
 /** One of my own invites (from this device, or another of mine: the inviter identity is mine). */
 export const ownInvite = async (i: Invite) => i.inviter === await identityPk() || !!(await db.get<Offer>('offers', i.o));
 
@@ -354,8 +382,9 @@ async function commit(g: Game, e: NostrEvent, kind: OutEntry['kind'], adopted = 
 function afterCommit(game: string) {
   send({ t: 'outbox' });
   send({ t: 'changed', game });
-  // (Committed as the page hides — the even-luck wait's plain draw: the worker publishes it too.)
-  handOver(typeof document !== 'undefined' && document.visibilityState === 'hidden');
+  // (Committed as the page hides — the even-luck wait's plain draw: the worker publishes it too; `signed`: Background
+  // Sync registered now in case the app is swiped away before pagehide.)
+  handOver(typeof document !== 'undefined' && document.visibilityState === 'hidden', false, true);
   parkAll().catch(() => {});
   closeNotifications(game).catch(() => {});
 }
@@ -363,8 +392,17 @@ function afterCommit(game: string) {
 /** {flush} to the service worker: it decides pushes; `hidden`, it also publishes (this page's sockets may die). With no
  *  active worker yet (a first visit's Accept, before it activates) the page pushes itself (each push is claimed
  *  atomically: push.ts). */
-export function handOver(hidden = false) {
-  (navigator.serviceWorker?.getRegistration('/') ?? Promise.resolve(undefined)).then(r => r?.active ? r.active.postMessage({ t: 'flush', hidden }) : pushAll()).catch(() => {});
+export function handOver(hidden = false, reconnected = false, signed = false) {
+  // Posted straight to the controller when hiding or committing: a closing page rarely lives long enough for
+  // getRegistration() to answer.
+  const c = hidden || signed ? navigator.serviceWorker?.controller : null;
+  c?.postMessage({ t: 'flush', hidden, reconnected });
+  (navigator.serviceWorker?.getRegistration('/') ?? Promise.resolve(undefined)).then(r => {
+    // (No network, or none that works: Chrome wakes the worker once there is one, and again some minutes later while anything
+    // is left, this app closed or not — sw.ts `sync`. Background Sync is Chromium's; elsewhere the next open sends it.)
+    if (hidden || signed || offline()) (r as { sync?: { register(tag: string): Promise<void> } } | undefined)?.sync?.register('outbox').catch(() => {});
+    return c ? undefined : r?.active ? r.active.postMessage({ t: 'flush', hidden, reconnected }) : pushAll(reconnected);
+  }).catch(() => {});
 }
 
 /** A friend game's accounting (DESIGN §6b): the module and leave table its Offer names, with its ruleset and graph —
@@ -372,6 +410,14 @@ export function handOver(hidden = false) {
 function accOf(g: Game, v: RF.View): Acc {
   const named = g.acc ?? { module: ACCOUNTING, leaves: shaOf(LEXICON.leaves) };
   return { ...named, graph: g.lexicon === shaOf(LEXICON.graph) ? LEXICON.graph : g.lexicon, leaves: named.leaves === shaOf(LEXICON.leaves) ? LEXICON.leaves : named.leaves, ruleset: v.ruleset };
+}
+
+/** What steerChoice runs on, LOADed ahead: a word drafted on her turn is confirmed within a second of her move. */
+export async function loadSteering(gameId: string): Promise<void> {
+  const g = await db.get<Game>('games', gameId);
+  if (!g?.state) return;
+  const v = await viewOf(g);
+  if (evenLuck(v.ruleset) && v.bag >= 2) await engine({ op: 'accLoad', acc: accOf(g, v) });
 }
 
 /** Even luck's choice bit for my move (DESIGN §6b; unverified): the referee's Steer gives the two blocks, the game so
@@ -390,8 +436,6 @@ export async function steerChoice(gameId: string, m: RF.Move): Promise<0 | 1> {
   const exchanged = 'exchange' in m ? Uint8Array.from(m.exchange) : new Uint8Array();
   return await engine<0 | 1>({ op: 'accSteer', acc: accOf(g, v), input: steerInput(RF.encodeMove(m), exchanged, s.blocks, s.transcript, s.key) });
 }
-/** Whether the engine has this game's accounting loaded (a cold one gets longer for even luck's bit). */
-export const accWarm = (g: Game, v: RF.View) => isWarm(accOf(g, v));
 
 /** Each side's draw luck in a finished game, points, mine and hers (DESIGN §6b): the referee's Deal valued by the
  *  accounting module the Offer named, computed once and kept with the game — then its even-luck choices re-checked
@@ -457,7 +501,8 @@ export async function suggestHeadStart(oppIdentity: string): Promise<{ pts: numb
   for (const g of decided) {
     if (margins.length === 8) break;
     // (A game of a few passes says nothing of skill: at least four plays.)
-    if ((await viewOf(g)).moves.filter(m => m.word).length < 4) continue;
+    const v = await viewOf(g).catch(() => null);
+    if (!v || v.moves.filter(m => m.word).length < 4) continue;
     // Below the level gate the raw margin (DESIGN §6b: luck-adjusting weak play adds noise), else net of luck.
     const gate = leveled(g.terminal!.scores);
     const l = gate ? await luckOf(g.id).catch(() => null) : null;
@@ -487,7 +532,7 @@ export async function headToHead(oppIdentity: string): Promise<{ w: number; l: n
     let by = o;
     // (A game of a few passes says nothing of skill — at least four plays, as for the head start — nor its rack luck;
     // below the level gate, DESIGN §6b, it counts as it ended.)
-    const l = [0, 6, 7, 8].includes(g.terminal!.end) && leveled(g.terminal!.scores) && (await viewOf(g)).moves.filter(m => m.word).length >= 4 ? await luckOf(g.id).catch(() => null) : null;
+    const l = [0, 6, 7, 8].includes(g.terminal!.end) && leveled(g.terminal!.scores) && ((await viewOf(g).catch(() => null))?.moves.filter(m => m.word).length ?? 0) >= 4 ? await luckOf(g.id).catch(() => null) : null;
     if (l) { r.adj++; const s = (g.host ? 1 : -1) * (g.terminal!.margin + (g.handicap ?? 0)) / 2 - (l.me - l.opp); by = s > 0 ? 'won' : s < 0 ? 'lost' : 'tie'; }
     r[by === 'won' ? 'aw' : by === 'lost' ? 'al' : 'at']++;
   }
@@ -530,7 +575,7 @@ export async function play(gameId: string, m: RF.Move, choice: 0 | 1 = 0, it?: I
     const step = res.step!;
     const next = await withState({ ...g, rolledBack: undefined, unsent: undefined }, step.state, r, 'me');
     return { g: next, out: [makeEntry(next, step.event, 'move', { seq: g.seq })], own: [ownEvent(step.event, g.id, 'move')], kvDel: it ? [intentKey(gameId)] : undefined, log: { ev: 'queued', kind: 'move', hash: step.event.id, seq: g.seq }, value: step.event };
-  }).then(e => { if (e) afterCommit(gameId); return e; });
+  }, true).then(e => { if (e) afterCommit(gameId); return e; });
 }
 
 /** The move's checks only (the confirm step's): the game they passed on (its head and seq: what a confirmed intent
@@ -550,9 +595,9 @@ export async function dryRun(gameId: string, m: RF.Move): Promise<Game> {
 export async function declare(gameId: string, what: number, check?: () => Promise<void>): Promise<void> {
   // (ops.rs Declare: the game fetched first — a move of my other device's may already have decided it — from relays of
   // 2 operators, as max takers; `check` then looks at what it brought.)
-  const g0 = await db.get<Game>('games', gameId);
-  if (what !== RF.Declare.claim && !(g0 && await Promise.race([fetchedWhole(g0).catch(() => false), new Promise<boolean>(r => setTimeout(() => r(false), 10_000))])))
-    throw new Error('Not enough relays answered, so this can’t be sent safely now: try again when you’re online.');
+  const g0 = await db.get<Game>('games', gameId), must = await isExported() || what === RF.Declare.surplus || what === RF.Declare.switched;
+  if (what !== RF.Declare.claim && !(g0 && await Promise.race([fetchedWhole(g0).catch(() => false), new Promise<boolean>(r => setTimeout(() => r(false), must ? 10_000 : 3000))])) && must)
+    throw new Error(offline() ? 'This can’t be sent safely right now: try again when you’re online.' : 'This can’t be sent safely from here: this connection doesn’t reach your games’ relays. Try again on another one.');
   await check?.();
   const once = what === RF.Declare.concede || what === RF.Declare.surplus || what === RF.Declare.switched;
   const e = await withGame<NostrEvent>(gameId, async g => {
@@ -560,7 +605,7 @@ export async function declare(gameId: string, what: number, check?: () => Promis
     const step = RF.declare(r, await identity(), Math.round(now()), g.state, what);
     const next = await withState(g, step.state, r, 'me');
     return { g: next, out: [{ ...makeEntry(next, step.event, 'declare', { seq: what === RF.Declare.claimEnd ? g.seq : undefined }), once: once || undefined }], own: [ownEvent(step.event, g.id, 'declare')], log: { ev: 'queued', kind: 'declare', what, hash: step.event.id }, value: step.event };
-  });
+  }, what === RF.Declare.claimEnd);
   if (e) afterCommit(gameId);
 }
 
@@ -626,13 +671,14 @@ export async function checkGame(gameId: string): Promise<void> {
   const g0 = await db.get<Game>('games', gameId);
   if (!g0?.state || !(g0.flags & RF.Flag.unchecked)) return;
   await withGame(gameId, async g => {
+    if (!g.state || !(g.flags & RF.Flag.unchecked)) return null;
     const r = await refFor(g, true);
     const res = RF.check(r, await identity(), g.state);
     const next = await withState(g, res.state, r, 'me');
     // Refused for good (a non-word): counted once, and later copies skipped (apply.ts).
     const fresh = res.refused.map(x => hex(x.id)).filter(id => !g.refusedIds?.includes(id));
     return { g: { ...next, refused: (g.refused ?? 0) + fresh.length, refusedIds: [...(g.refusedIds ?? []), ...fresh].slice(-20) }, log: fresh.length ? { ev: 'refused', n: fresh.length, why: 'check' } : undefined };
-  });
+  }, true);
 }
 
 // ---- share-move links (DESIGN §5) ------------------------------------------------------------------------------------

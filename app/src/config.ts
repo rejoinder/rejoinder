@@ -33,6 +33,8 @@ export const BUILD = { version: env.VITE_BUILD ?? 'dev', referee: env.VITE_REFER
 export const BUILD_RELAYS: RelayRef[] = env.VITE_RELAYS
   ? env.VITE_RELAYS.split(',').map(s => { const [url, op, sw] = s.split('|'); return { url, op: op || url, sw: sw || undefined }; })
   : curated.relays;
+/** The curated lists before this one, by hash (/d/ keeps every list): earlier builds' self-index records are there. */
+export const PAST_LISTS: string[] = env.VITE_RELAYS ? [] : ['24d21ccc9b92f2fa35b08f889d381248cfeebc7745d92b610eb91ea8f5abce51'];
 
 /** The game kind (regular, `p`-routed, NIP-44 content; accepted with fresh keys by the probed relays). */
 /** "Report a problem" (DESIGN §7c): the public key reports are encrypted to (its secret lives outside the repo). */

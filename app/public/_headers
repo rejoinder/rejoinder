@@ -1,8 +1,10 @@
+# unlisted dogfood (DESIGN §12): drop X-Robots-Tag at public release
 /*
   Content-Security-Policy: frame-ancestors 'none'
   X-Frame-Options: DENY
   X-Content-Type-Options: nosniff
   Referrer-Policy: no-referrer
+  X-Robots-Tag: noindex
 
 /
   Cache-Control: no-cache, no-store, must-revalidate
@@ -11,6 +13,9 @@
   Cache-Control: no-cache, no-store, must-revalidate
 
 /sw.js
+  Cache-Control: no-cache, no-store, must-revalidate
+
+/deployed.txt
   Cache-Control: no-cache, no-store, must-revalidate
 
 /d/*

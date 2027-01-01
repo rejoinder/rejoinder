@@ -6,12 +6,12 @@
 import * as RF from '../../crates/referee/js/referee.ts';
 import * as db from './db';
 import { send } from './bus';
-import { now } from './clock';
-import { identity, myTopic, myEndpoints, standaloneIos, onFcm, mailboxOnly } from './keys';
+import { now, sampleClock } from './clock';
+import { identity, exported, myTopic, myEndpoints, standaloneIos, onFcm, mailboxOnly } from './keys';
 import { referee, refereeFor, verify, linkKey, type NostrEvent } from './referee';
 import { makeEntry, hooks, pushedOk, type OutEntry, type PushState } from './outbox';
 import { DEFAULT_NAME, over, fromView, gameFrom, readAcceptTerms, readAck, readNote, ackPayload, appPayload, ptag, rematchLive, notifiedKey, endKey as endClaim, noteKey, proposeKey, type Game, type Offer, type Path } from './model';
-import { hex, unhex, pinned, pinnedPath, sameBytes, b64url } from './util';
+import { hex, unhex, pinned, pinnedPath, sameBytes, b64url, withTimeout } from './util';
 import { LEXICON, shaOf } from './rules';
 import { appendChat, chatKey, chatText, muteKey, type Chat, type ChatLine } from './chat';
 
@@ -24,6 +24,8 @@ export interface StoredEvent {
 }
 
 export type Result = 'applied' | 'dup' | 'stale' | 'gap' | 'rejected' | 'later';
+/** What applying an event came to; `busy`: its game (or invite) stayed locked, so it wasn't tried. */
+export interface Answer { r: Result; game: string; applied?: RF.Applied; busy?: true }
 
 // ---- the referee of a game --------------------------------------------------------------------------------------
 
@@ -117,7 +119,7 @@ async function gameByKeys(author: string, p: string | undefined): Promise<Game |
 }
 
 /** Routes and applies one raw event (from any source). */
-export async function incoming(raw: unknown, path: Path, relay: string | undefined): Promise<{ r: Result; game: string; applied?: RF.Applied } | null> {
+export async function incoming(raw: unknown, path: Path, relay: string | undefined): Promise<Answer | null> {
   const x = await route(raw);
   return x && await applyRouted(x, path, relay);
 }
@@ -125,7 +127,7 @@ export async function incoming(raw: unknown, path: Path, relay: string | undefin
 /** A game's lock was held by someone else for 8 s (a suspended page): a page action says so instead of vanishing. */
 export class Busy extends Error { constructor() { super('This game is busy on this device: try again.'); } }
 
-async function locked(lock: string, game: string, fn: () => Promise<{ r: Result; wrote: boolean; ack?: boolean; applied?: RF.Applied; game?: string }>): Promise<{ r: Result; game: string; applied?: RF.Applied; busy?: true }> {
+async function locked(lock: string, game: string, fn: () => Promise<{ r: Result; wrote: boolean; ack?: boolean; applied?: RF.Applied; game?: string }>): Promise<Answer> {
   // Bounded: a suspended page holding the lock must not stall a push handler (the event comes again by catch-up).
   const got = await navigator.locks.request(lock, { signal: AbortSignal.timeout(8000) }, fn).catch(e => {
     if ((e as DOMException)?.name === 'AbortError' || (e as DOMException)?.name === 'TimeoutError') return null;
@@ -139,8 +141,10 @@ async function locked(lock: string, game: string, fn: () => Promise<{ r: Result;
 }
 
 /** Runs `fn` on the game under its lock and stores what it returns (a page's own actions use it too; Busy when the
- *  lock stayed taken). */
-export async function withGame<T>(id: string, fn: (g: Game) => Promise<{ g: Game; out?: OutEntry[]; own?: StoredEvent[]; drop?: string[]; known?: string[]; kvDel?: string[]; noted?: string; chat?: { line: ChatLine; muted: boolean; here?: boolean }; log?: Record<string, unknown>; value?: T } | null>): Promise<T | undefined> {
+ *  lock stayed taken). Pre-loads the game's referee (and word list when `words`) outside the lock so fetches never hold it. */
+export async function withGame<T>(id: string, fn: (g: Game) => Promise<{ g: Game; out?: OutEntry[]; own?: StoredEvent[]; drop?: string[]; known?: string[]; kvDel?: string[]; noted?: string; chat?: { line: ChatLine; muted: boolean; here?: boolean }; log?: Record<string, unknown>; value?: T } | null>, words = false): Promise<T | undefined> {
+  const pre = await db.get<Game>('games', id);
+  if (pre?.state) await refFor(pre, words);
   let value: T | undefined;
   const res = await locked('game:' + id, id, async () => {
     const g = await db.get<Game>('games', id);
@@ -163,16 +167,31 @@ async function myAck(path: Path, createdAt: number, t: number, extra: { pl?: num
 
 const status = (e: unknown) => e instanceof RF.RefereeError ? e.status : undefined;
 
-export async function applyRouted(x: Routed, path: Path, relay: string | undefined): Promise<{ r: Result; game: string; applied?: RF.Applied }> {
-  if (x.offer) return applyAccept(x.offer, x.e, path, relay);
-  const res = await applyGame(x, path, relay);
+/** Events that came dated ahead of this clock (status 14): its offset was taken again, once for each. */
+const ahead = new Set<string>();
+
+export async function applyRouted(x: Routed, path: Path, relay: string | undefined): Promise<Answer> {
+  const apply = () => x.offer ? applyAccept(x.offer, x.e, path, relay) : applyGame(x, path, relay);
+  let res = await apply();
+  // (The offset may be stale, the device's own clock set right since: her move would wait for as long as it was off.)
+  if (res.r === 'later' && !ahead.has(x.e.id) && ahead.add(x.e.id) && await withTimeout(sampleClock(), 3000).catch(() => false)) res = await apply();
+  if (x.offer) return res;
   // A game of mine whose taker just made the first move: the same friend's other Accept is set aside now.
   // (Not awaited: settleOffer's own fetch comes through here, and would wait on itself.)
   if (res.applied?.fresh && res.applied.type === RF.Type.turn && x.game!.host && x.game!.offer && x.game!.seq <= 2) settleOffer(x.game!.offer).catch(() => {});
   return res;
 }
 
-async function applyGame(x: Routed, path: Path, relay: string | undefined): Promise<{ r: Result; game: string; applied?: RF.Applied }> {
+async function applyGame(x: Routed, path: Path, relay: string | undefined): Promise<Answer> {
+  // Its referee (version and word list are fixed for life) is resolved outside the game lock.
+  const first = await applyOnce(x, path, relay, await refFor(x.game!), false);
+  if (first.r !== 'gap') return first;
+  // 11 is also a play forking past the per-seq cap seen without the word list: retry once with it, after Check.
+  const rw = await refFor(x.game!, true).catch(() => null);
+  return rw ? applyOnce(x, path, relay, rw, true) : first;
+}
+
+function applyOnce(x: Routed, path: Path, relay: string | undefined, r: RF.Referee, withWords: boolean): Promise<Answer> {
   const id = x.game!.id;
   return locked('game:' + id, id, async () => {
     const g = await db.get<Game>('games', id);
@@ -180,7 +199,6 @@ async function applyGame(x: Routed, path: Path, relay: string | undefined): Prom
     // Refused for good after a re-sync (DESIGN §6): later copies change nothing.
     if (g.refusedIds?.includes(x.e.id)) return { r: 'dup', wrote: false };
     const t = Math.round(now());
-    let r = await refFor(g);
     let checked: Pick<Game, 'refused' | 'refusedIds'> | undefined;
     const me = await identity();
     // Her events: this device's receipt, acked in the same call. Mine (another device's): fetched from a relay, its
@@ -190,19 +208,12 @@ async function applyGame(x: Routed, path: Path, relay: string | undefined): Prom
     let res: RF.Applied;
     const ack = x.mine ? undefined : await myAck(path, x.e.created_at, t, extra);
     try {
-      try { res = RF.apply(r, me, t, received, g.state, x.e, ack); }
-      catch (err) {
-        // 11 is also a play forking past the per-seq cap seen without the word list: once more with it, after Check.
-        if (status(err) !== 11) throw err;
-        const rw = await refFor(g, true).catch(() => null);
-        if (!rw) throw err;
-        const c = RF.check(rw, me, g.state);
-        res = RF.apply(rw, me, t, received, c.state, x.e, ack);
-        r = rw;
-        // (Plays Check refused: counted once, later copies skipped — as games.ts checkGame.)
+      if (withWords) {
+        const c = RF.check(r, me, g.state);
+        res = RF.apply(r, me, t, received, c.state, x.e, ack);
         const fresh = c.refused.map(x => hex(x.id)).filter(id => !g.refusedIds?.includes(id));
         if (fresh.length) checked = { refused: (g.refused ?? 0) + fresh.length, refusedIds: [...(g.refusedIds ?? []), ...fresh].slice(-20) };
-      }
+      } else res = RF.apply(r, me, t, received, g.state, x.e, ack);
     } catch (err) {
       const s = status(err);
       if (s === 7) return { r: 'stale', wrote: false };
@@ -401,7 +412,9 @@ export async function answered(v: RF.View, game: string): Promise<string[]> {
 
 /** An Accept of one of my Offers: a new game (its own state; the Offer state stays for other takers), then max takers.
  *  A taker's event that came before its Accept (11) waits on the Offer and is applied once the game exists. */
-async function applyAccept(o: Offer, e: NostrEvent, path: Path, relay: string | undefined): Promise<{ r: Result; game: string; applied?: RF.Applied }> {
+async function applyAccept(o: Offer, e: NostrEvent, path: Path, relay: string | undefined): Promise<Answer> {
+  // Pre-load the offer's referee module outside the lock.
+  await refereeFor(o.version);
   // (Max takers isn't settled here: only at a catch-up's end, after fetching the games it would decide: sync.ts.)
   const res = await locked('offer:' + o.id, o.id, async () => {
     const t = Math.round(now());
@@ -419,7 +432,7 @@ async function applyAccept(o: Offer, e: NostrEvent, path: Path, relay: string | 
         return { r: 'gap', wrote: false };
       }
       await db.log({ ev: 'refused', kind: 'accept', hash: e.id, status: s ?? String(err).slice(0, 100) });
-      return { r: s === 7 ? 'stale' : 'rejected', wrote: false };
+      return { r: s === 7 ? 'stale' : s === 14 ? 'later' : 'rejected', wrote: false };
     }
     if (!res.newGame) return { r: 'dup', wrote: false };
     const v = RF.view(r, me, t, res.state);
@@ -546,11 +559,12 @@ export async function knownNick(oppIdentity?: string): Promise<string | undefine
 
 /** A game record about to be stored over `cur`: the fields other writers own — timer parks, the reminder mark, my name
  *  for her, time I gave, its luck and re-check, the self-index marks, Forget me's mark, my push topic (a rotation), my
- *  rack order — kept as they are now. */
+ *  rack order, and the board draft (cleared once my turn ends, the game ends, or 2+ turns jump ahead) — kept as they are now. */
 export function keep(cur: Game | undefined, g: Game): Game {
   if (!cur) return g;
   const ix = (cur.ixAt ?? 0) >= (g.ixAt ?? 0) ? { ixAt: cur.ixAt, ixOver: cur.ixOver, ixHad: cur.ixHad, ixList: cur.ixList } : {};
   return { ...g, parks: cur.parks, reminded: cur.reminded ?? g.reminded, nick: cur.nick ?? g.nick, shown: cur.shown || g.shown, luck: cur.luck ?? g.luck, order: cur.order ?? g.order,
+    draft: over(g) || (cur.turn === 'me' && g.turn !== 'me') || g.seq >= cur.seq + 2 ? undefined : cur.draft,
     check: cur.check ?? g.check, evDeleted: cur.evDeleted || g.evDeleted, myTopic: cur.myTopic || g.myTopic,
     snoozed: Math.max(cur.snoozed ?? 0, g.snoozed ?? 0) || undefined, ...ix, ixBig: cur.ixBig || g.ixBig,
     endedAt: cur.endedAt ?? g.endedAt ?? (over(g) && !over(cur) ? now() : undefined) };
@@ -634,7 +648,7 @@ export async function rebuildGame(id: string, evs: NostrEvent[], fetchedAt: numb
     const { drop } = settled;
     const known = await answered(v, g.id);
     return { g: next, out, drop, known, log: { ev: 'rebuild', n: evs.length, refused: res.refusals.map(x => x.status).join() || undefined, rolledBack: drop.length || undefined } };
-  });
+  }, true);
 }
 
 /** An own event's first relay OK starts her clock as I count it (Published, DESIGN §7). */
@@ -651,16 +665,15 @@ export async function published(gameId: string, id: string, ms: number): Promise
 /** DESIGN §7 timeouts settled by the clock alone: a claim standing against me is conceded once my own receipt-based
  *  deadline has passed — and only right after a completed fetch of the game (Declare's host rule: a concession is final
  *  at its position, so it mustn't cut an in-time move another device of mine already published); my claim goes out
- *  unprompted 7 days past her deadline, unless I gave her time. `fetched(id)`: fetches the game now (pages); a service
- *  worker relies on its run's catch-up. */
+ *  unprompted 7 days past her deadline, or past the time I gave her. */
 export async function settleClaims(): Promise<void> {
   for (const g0 of await db.all<Game>('games')) {
     if (g0.kind !== 'friend' || !g0.state || (g0.terminal && !g0.terminal.provisional)) continue;
     const t = now();
     const conceding = !!g0.terminal?.provisional && g0.turn === 'me' && g0.deadline > 0 && t > g0.deadline;
-    const claiming = !g0.terminal && g0.turn === 'opp' && g0.deadline > 0 && t > g0.deadline + 7 * 864e5 && !((g0.snoozed ?? 0) > t);
+    const claiming = !g0.terminal && g0.turn === 'opp' && g0.deadline > 0 && t > Math.max(g0.deadline, g0.snoozed ?? 0) + 7 * 864e5;
     if (!conceding && !claiming) continue;
-    if (conceding && !(await fetchedWhole(g0).catch(() => false))) continue;
+    if (conceding && !(await fetchedWhole(g0).catch(() => false)) && await exported()) continue;
     const settled = await withGame(g0.id, async g => {
       const r = await refFor(g);
       let step: RF.Step;

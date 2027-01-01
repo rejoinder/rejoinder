@@ -1,15 +1,15 @@
 // Page runtime: the service-worker registrations, the page's relay pool, the visible bit, the hide hand-off, the
 // notification permission flow, badge, persistence.
 import * as db from './db';
-import { on, send } from './bus';
+import { on, send, retire } from './bus';
 import { loadClock, sampleClock, now } from './clock';
 import { NETWORK, IN_APP, PUSH, noPushHere } from './config';
 import { Pool } from './net';
-import { handOver, registerPush, shorten } from './games';
+import { handOver, registerPush, shorten, ownTables } from './games';
 import { parkAll } from './timers';
 import { over, type Game, type Offer } from './model';
 import * as RF from '../../crates/referee/js/referee.ts';
-import { unb64url, hex } from './util';
+import { unb64url, hex, sleep } from './util';
 import { refFor } from './apply';
 import type { NostrEvent } from './referee';
 import { incoming, settleClaims } from './apply';
@@ -17,7 +17,7 @@ import { referee, refereeFor } from './referee';
 import { identity, noSubscription } from './keys';
 import { writePass } from './selfindex';
 import { topics, registerMailbox, underWay, WORKER_FORGOT, type RegState } from './register';
-import { completeLeftovers } from './intent';
+import { completeLeftovers, closeStale } from './intent';
 import { readMailbox, MAIL_STALE } from './sync';
 
 export const IOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
@@ -30,9 +30,9 @@ export function askNotifications(): Promise<NotificationPermission> {
   // Nothing to ask for where this build can't push (the banner says so).
   if (noPushHere(navigator.userAgent)) return Promise.resolve(Notification.permission);
   db.kv.set('permAsked', Date.now());
-  return Notification.requestPermission().then(async p => {
+  return Notification.requestPermission().then(p => {
     // Persistent storage right after a yes (Firefox asks for it too; on later loads it isn't asked again).
-    if (p === 'granted') { navigator.storage?.persist?.().catch(() => {}); await granted(); }
+    if (p === 'granted') { navigator.storage?.persist?.().catch(() => {}); granted().catch(() => {}); }
     send({ t: 'changed' });
     return p;
   });
@@ -45,6 +45,7 @@ async function granted() {
 
 export async function badge() {
   const n = (await db.all<Game>('games')).filter(g => g.kind === 'friend' && g.turn === 'me').length;
+  document.title = n ? `(${n}) Rejoinder` : 'Rejoinder';
   try { n ? await navigator.setAppBadge?.(n) : await navigator.clearAppBadge?.(); } catch { /* unsupported */ }
 }
 
@@ -54,11 +55,15 @@ type InstallPrompt = Event & { prompt(): Promise<void>; userChoice: Promise<{ ou
 let installPrompt: InstallPrompt | null = null;
 const installListeners = new Set<() => void>();
 export const canInstall = () => !!installPrompt;
-/** A new build took over (its worker activated): pages are still running the old code until reloaded. */
+/** The host serves another build than this page (a deploy or rollback): pages run the old code until reloaded. */
 let updateReady = false;
 const updateListeners = new Set<() => void>();
 export const updated = () => updateReady;
 export function onUpdate(f: () => void) { updateListeners.add(f); return () => updateListeners.delete(f); }
+/** Why not to reload into it just now (`intoUpdate`): a puzzle’s placed tiles, a blank’s letter or an exchange being chosen, a move going out (ui/Board.tsx),
+ *  text typed and not sent, or the recovery phrase on screen. */
+export const holdReload = new Set<object>();
+const held = () => holdReload.size > 0 || !!document.querySelector('ol.phrase') || [...document.querySelectorAll<HTMLInputElement>('input:not([type], [readonly])')].some(i => i.value);
 export const installed = () => matchMedia('(display-mode: standalone)').matches || (navigator as { standalone?: boolean }).standalone === true;
 /** iOS Safari outside an installed app: ITP wipes its storage after 7 days without a visit (DESIGN §7b). */
 export const iosBrowser = () => IOS && !installed();
@@ -85,42 +90,75 @@ function goingAway() {
 
 
 export async function boot(shared?: string) {
-  // Page errors go to the log "Report a problem" shows.
-  addEventListener('error', e => { db.log({ ev: 'error', msg: String(e.message).slice(0, 300) + (e.filename ? ` (${e.filename.split('/').pop()}:${e.lineno})` : '') }); });
-  addEventListener('unhandledrejection', e => { db.log({ ev: 'error', msg: 'unhandled: ' + String((e.reason as Error)?.stack ?? e.reason).slice(0, 300) }); });
+  // Page errors go to the log "Report a problem" shows (Firefox and WebKit omit the message from Error.stack).
+  const told = (x: unknown) => { const s = (x as Error | undefined)?.stack, m = String(x); return (!s ? m : s.startsWith(m) ? s : m + '\n' + s).slice(0, 400); };
+  addEventListener('error', e => { db.log({ ev: 'error', msg: e.error ? told(e.error) : (String(e.message) + (e.filename ? ` (${e.filename.split('/').pop()}:${e.lineno}:${e.colno})` : '')).slice(0, 400) }); });
+  addEventListener('unhandledrejection', e => { db.log({ ev: 'error', msg: 'unhandled: ' + told(e.reason) }); });
   addEventListener('beforeinstallprompt', e => { e.preventDefault(); installPrompt = e as InstallPrompt; installListeners.forEach(f => f()); });
   // A new build: the installed app is resumed, not navigated, so it checks on every return and says so when one is
   // waiting (Home offers the reload; a game in progress isn't interrupted).
-  // (Not the first install: then there was no controller before.)
-  const hadController = !!navigator.serviceWorker?.controller;
-  navigator.serviceWorker?.addEventListener('controllerchange', () => { if (!hadController) return; updateReady = true; updateListeners.forEach(f => f()); });
+  // (Not when this page is the build served now: a first visit, or the first open after a deploy — navigations go to the
+  // network first, so the page is new before its worker is.)
+  let controlled = !!navigator.serviceWorker?.controller, cached = false;
+  const look = async () => {
+    const src = document.querySelector('script[type=module]')?.getAttribute('src');
+    const served = src ? await fetch('/', { cache: 'no-store' }).then(r => r.ok ? r.text() : '').catch(() => '') : '';
+    if (!served || served.includes(src!) || !/\/assets\/[\w.-]+\.js/.test(served) || updateReady) return;
+    updateReady = true; updateListeners.forEach(f => f());
+  };
+  navigator.serviceWorker?.addEventListener('controllerchange', () => {
+    // An update's worker precaches `assets/*` in install, not new tables or older games' pinned tables: asked for here
+    // so offline play survives it (not a first visit's: Home and the game screen ask for those, off tap-to-rack).
+    if (NETWORK && controlled) {
+      Promise.all([navigator.serviceWorker.ready, ownTables()]).then(([r, also]) => r?.active?.postMessage({ t: 'precache-later', also })).catch(() => {});
+    }
+    cached ||= controlled;
+    controlled = true;
+    look();
+  });
+  /** Back in the app with a newer build waiting: into it now, once its worker has its files cached, unless something
+   *  would be lost — or offline, where that build's engine may not have arrived yet. Whether it reloads. */
+  let reloading = false;
+  const intoUpdate = () => { if (reloading || !updateReady || !cached || navigator.onLine === false || held()) return false; reloading = true; location.reload(); return true; };
+  // (Asked for a screen meanwhile — the notification tapped to come back, a link: reloaded at that address.)
+  addEventListener('hashchange', e => { if (reloading) { e.stopImmediatePropagation(); location.reload(); } });
+  addEventListener('pageshow', e => { if ((e as PageTransitionEvent).persisted) intoUpdate(); });
   // The worker can't see hash routes (Client.url doesn't follow them): asked, the page says which screen it shows.
   navigator.serviceWorker?.addEventListener('message', e => { if ((e.data as { t?: string })?.t === 'which') e.ports[0]?.postMessage({ hash: location.hash }); });
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') navigator.serviceWorker?.getRegistration('/').then(r => r?.update()).catch(() => {});
+    if (document.visibilityState !== 'visible' || intoUpdate()) return;
+    // (Also register if none exists yet — e.g. the initial registration failed during a deploy rollout.)
+    navigator.serviceWorker?.getRegistration('/').then(r => r ? r.update() : navigator.serviceWorker.register('/sw.js', { scope: '/', updateViaCache: 'none' })).catch(() => {});
+    // (The host's page may have moved on since this page loaded — a deploy, a rollback, or an earlier check answered by the old build.)
+    if (!updateReady) look();
   });
+  addEventListener('online', () => { if (!updateReady) look(); });
   // P0a (no network): only the app's own service worker, for offline play; no identity, push or sockets. (A worker is
   // never unregistered because an update fetch failed — a 404 or 451 from a host must not take the app off a phone.)
   if (!NETWORK) {
     await navigator.serviceWorker?.register('/sw.js', { scope: '/', updateViaCache: 'none' }).catch(e => console.warn('sw', e));
     return;
   }
-  await loadClock();
+  // (This build's worker says it too, as it takes over; here for a tab that holds the database already.)
+  retire();
+  // (A storage failing as the app opens, a full device's, is waited for: a page that stopped here would never connect.)
+  let waited = false;
+  while (!(await loadClock().then(() => true, () => false))) { waited = true; await sleep(1000); }
+  if (waited) send({ t: 'changed' });
   sampleClock().catch(() => {});
   referee().catch(() => {});
   // The identity (from a new recovery-phrase seed) is made from the moment the app loads — except in an in-app browser,
   // whose storage the player would lose (the invite page sends them to the system browser).
-  if (!IN_APP(navigator.userAgent)) identity().catch(e => console.warn('identity', e));
+  if (!IN_APP(navigator.userAgent)) identity().then(() => db.onReopen(() => { db.kv.get('identity').then(v => { if (!v) location.reload(); }, () => {}); }), e => console.warn('identity', e));
   if ('serviceWorker' in navigator) {
     // One registration, the app's own scope (DESIGN §5). Standalone iOS is advertised in Accepts and acks whatever the
     // push state (DESIGN §5), and acks are often signed in the service worker, which can't see the display mode.
-    await db.kv.set('ios', IOS);
-    await db.kv.set('standaloneIos', IOS && installed());
-    await navigator.serviceWorker.register('/sw.js', { scope: '/', updateViaCache: 'none' }).catch(e => console.warn('sw', e));
-    navigator.serviceWorker.addEventListener('message', e => {
-      if (e.data?.t === 'push') pool?.revive();
-      if (e.data?.t === 'open') location.hash = e.data.game ? '#/g/' + e.data.game : '#/';
-    });
+    await db.kv.set('ios', IOS).catch(() => {});
+    await db.kv.set('standaloneIos', IOS && installed()).catch(() => {});
+    // (Not waited for: a first visit would open no socket before it — an invited friend's Accept stuck for as long as
+    // /sw.js is.)
+    navigator.serviceWorker.register('/sw.js', { scope: '/', updateViaCache: 'none' }).catch(e => console.warn('sw', e));
+    navigator.serviceWorker.addEventListener('message', e => { if (e.data?.t === 'push') pool?.revive(); });
   }
   shortenOpen();
   // A move confirmed here as the app closed and never signed (DESIGN §6b, intent.ts): completed — or dropped, the game
@@ -140,22 +178,24 @@ export async function boot(shared?: string) {
   // A cold open reads the Worker's mailbox beside the relays (DESIGN §4).
   readMailbox('catchup').catch(e => db.log({ ev: 'mail', msg: String(e).slice(0, 100) }));
   document.addEventListener('visibilitychange', () => {
+    if (reloading) return;
     if (document.visibilityState !== 'visible') { hiddenAt ||= Date.now(); goingAway(); }
     // Each open (a resumed installed app included) registers again, forced (DESIGN §5: "rechecked with the
     // subscription every open"): ntfy deletes a subscription after one failed push and still answers the sender 200.
     else { handedOff = false; revive(); parkAll().catch(() => {}); registerPush(true).catch(() => {}); registerMailbox(true).catch(() => {}); }
   });
   addEventListener('pagehide', goingAway);
-  addEventListener('pageshow', e => { if ((e as PageTransitionEvent).persisted) { handedOff = false; revive(); registerPush(true).catch(() => {}); registerMailbox(true).catch(() => {}); } });
+  addEventListener('pageshow', e => { if (!reloading && (e as PageTransitionEvent).persisted) { handedOff = false; revive(); registerPush(true).catch(() => {}); registerMailbox(true).catch(() => {}); } });
   // (Back online: a registration that failed for want of a connection is made now — topicsChanged leaves failures be.)
-  addEventListener('online', () => { revive(); registerPush().catch(() => {}); registerMailbox().catch(() => {}); });
-  document.addEventListener('resume', revive);
+  addEventListener('online', () => { revive(true); registerPush().catch(() => {}); registerMailbox().catch(() => {}); });
   // An apply that queued something owed a push (a receipt needs none; a concession, a claim, a decline do): the worker
   // decides pushes, so it hears at once instead of at the pool's next tick.
-  on(m => { if (m.t === 'changed') { badge(); reminders(); topicsChanged(); } if (m.t === 'outbox') handOver(); if (m.t === 'identity') location.reload(); });
+  on(m => { if (m.t === 'changed') { badge().catch(() => {}); reminders(); topicsChanged(); } if (m.t === 'outbox') handOver(); if (m.t === 'identity') location.reload(); });
   // Timeouts that settle by the clock alone (an early claim to concede later, a claim 7 days unanswered): DESIGN §7.
   settleClaims().catch(() => {});
   setInterval(() => { if (document.visibilityState === 'visible') settleClaims().catch(() => {}); }, 30e3);
+  // (A page left open: where her network or mine lets no relay through, her move waits in the mailbox alone.)
+  setInterval(() => { if (document.visibilityState === 'visible') underWay().then(on_ => { if (on_) mail(); }).catch(() => {}); }, 30e3);
   // (And soon after a change — a claim against me just applied concedes now, not at the next tick.)
   let settleSoon: ReturnType<typeof setTimeout> | undefined;
   on(m => { if (m.t === 'changed') { clearTimeout(settleSoon); settleSoon = setTimeout(() => settleClaims().catch(() => {}), 1500); } });
@@ -176,7 +216,7 @@ export async function boot(shared?: string) {
     }).catch(() => {});
   });
   document.addEventListener('visibilitychange', () => { if (document.visibilityState !== 'visible') writeIndex(); });
-  badge();
+  badge().catch(() => {});
   if ('Notification' in window && Notification.permission === 'granted') granted().catch(() => {});
   // No notifications here: at the Worker its topics are still bound to this player, so its mailbox can be read (DESIGN §4).
   else registerMailbox(true).catch(() => {});
@@ -226,13 +266,26 @@ function shortenOpen() {
 
 /** Sockets checked and re-queried; the worker gets a {flush} too, for pushes still owed (failed while offline). */
 let hiddenAt = 0;
-function revive() {
+/** The Worker's mailbox again once its last read is stale (DESIGN §4: a read on every resume would bind requests first) —
+ *  sooner with no relay connected (a network that blocks them: her moves come only by it). */
+let mailTried = 0;
+function mail() {
+  const stale = pool.status().some(r => r.state === 'open') ? MAIL_STALE : MAIL_STALE / 2;
+  db.kv.get<number>('mailAt').then(at => {
+    if (Date.now() - Math.max(at ?? 0, mailTried) > stale)
+      return readMailbox('catchup').then(n => { if (n < 0) mailTried = Date.now(); });
+  }).catch(() => {});
+}
+
+function revive(reconnected = false) {
   pool.revive(hiddenAt ? Date.now() - hiddenAt : 0);
   hiddenAt = 0;
-  handOver();
+  if (reconnected) mailTried = 0;
+  handOver(false, reconnected);
   shortenOpen();
-  // The Worker's mailbox again once its last read is stale (DESIGN §4: a read on every resume would bind requests first).
-  db.kv.get<number>('mailAt').then(at => { if (Date.now() - (at ?? 0) > MAIL_STALE) return readMailbox('catchup'); }).catch(() => {});
+  // (The device's own clock may have been set right meanwhile.)
+  sampleClock().catch(() => {});
+  mail();
 }
 
 /** A new topic (a rotation, or the inviter's switch from the link topic) is registered at once. */
@@ -257,9 +310,10 @@ function topicsChanged() {
   }, Math.max(1000, topicAt + 60e3 - Date.now()));
 }
 
-/** Turns change on any apply: the reminder follows (debounced; a re-park is a request against ntfy's quota). */
+/** Turns change on any apply: the reminder follows (debounced; a re-park is a request against ntfy's quota), and a "your
+ *  turn" notification my other device has answered goes. */
 let remTimer: ReturnType<typeof setTimeout> | undefined;
-function reminders() { clearTimeout(remTimer); remTimer = setTimeout(() => parkAll().catch(() => {}), 3000); }
+function reminders() { clearTimeout(remTimer); remTimer = setTimeout(() => { parkAll().catch(() => {}); closeStale().catch(() => {}); }, 3000); }
 
 /** Notification claims and the delivery log don't grow without bound. */
 async function prune() {

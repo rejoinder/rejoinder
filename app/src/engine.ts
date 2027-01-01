@@ -1,58 +1,55 @@
 // The page's door to the engine worker (engineWorker.ts) and the local games' store. A bot game is the engine's
 // record (ruleset hash, seed, seats, transcript) kept in IndexedDB after every turn; the engine re-checks it on open.
 import * as db from './db';
-import { hex, random } from './util';
+import { hex, random, fetchBytes } from './util';
 import { send } from './bus';
-import type { Req, State, PreviewOut, PuzzleDay, Named, Acc } from './engineWorker';
+import type { Req, State, PreviewOut, PuzzleDay, Named } from './engineWorker';
 import { ACCOUNTING } from './accounting';
 import { standardRuleset, buildLex, LEXICON, BOARD, KOMI_HALVES, shaOf } from './rules';
 import type { Lex } from './engineWorker';
+import workerUrl from './engineWorker?worker&url';
 
 export type { State, PreviewOut, PuzzleDay };
 
-let w: Worker | null = null;
+let w: Promise<Worker> | null = null;
 let n = 0;
 const pending = new Map<number, { res: (v: unknown) => void; rej: (e: unknown) => void }>();
-/** The accountings (module and tables) the current worker holds loaded: its first answer on one loaded it. */
-const loaded = new Set<string>();
-const accKey = (a: Acc) => [a.module, shaOf(a.leaves), shaOf(a.graph), a.ruleset.join()].join(' ');
-/** Whether the engine has a game's accounting loaded (DESIGN §6b: a cold one gets longer for even luck's bit). */
-export const isWarm = (a: Acc) => loaded.has(accKey(a));
 
-/** The engine crashed (a wasm panic poisons its instance; a worker script error): its worker is gone, with its games. */
+/** The engine crashed (a wasm panic poisons its instance; a worker script error) or couldn't be loaded: its worker is gone,
+ *  with its games. */
 class EngineCrash extends Error {}
 function crash(msg: string) {
+  db.log({ ev: 'engine', msg: 'crashed: ' + String(msg).slice(0, 100) });
   for (const p of pending.values()) p.rej(new EngineCrash(msg));
   pending.clear();
-  loaded.clear();
-  w?.terminate();
+  w?.then(x => x.terminate(), () => {});
   w = null;
 }
 
-function worker(): Worker {
-  if (w) return w;
-  loaded.clear();
-  w = new Worker(new URL('./engineWorker.ts', import.meta.url), { type: 'module' });
-  w.onmessage = e => {
-    if (e.data.log) { db.log({ ev: 'engine', msg: e.data.log }); return; }
-    if (e.data.fatal) { db.log({ ev: 'engine', msg: 'crashed: ' + String(e.data.err).slice(0, 100) }); crash(e.data.err); return; }
-    const p = pending.get(e.data.n);
-    if (!p) return;
-    pending.delete(e.data.n);
-    'err' in e.data ? p.rej(e.data.err) : p.res(e.data.ok);
-  };
-  w.onerror = e => crash(e.message);
-  return w;
+/** (Its script is fetched first, into the browser's cache: fetchBytes gives up on a stalled request, so it can be asked for
+ *  again. A worker's own request outlives the worker, and the next worker waits behind it — in Chrome 20 s.) */
+function worker(): Promise<Worker> {
+  return (w ??= fetchBytes(workerUrl).then(() => {
+    const x = new Worker(workerUrl, { type: 'module' });
+    x.onmessage = e => {
+      if (e.data.log) { db.log({ ev: 'engine', msg: e.data.log }); return; }
+      if (e.data.fatal) { crash(e.data.err); return; }
+      const p = pending.get(e.data.n);
+      if (!p) return;
+      pending.delete(e.data.n);
+      'err' in e.data ? p.rej(e.data.err) : p.res(e.data.ok);
+    };
+    x.onerror = e => crash(e.message || 'couldn’t load the engine');
+    return x;
+  }));
 }
 
 function send1<T>(req: Req): Promise<T> {
   return new Promise<T>((res, rej) => {
     const id = ++n;
     pending.set(id, { res: res as (v: unknown) => void, rej });
-    worker().postMessage({ n: id, req });
-  }).then(v => {
-    if ('acc' in req && req.acc && 'graph' in req.acc) loaded.add(accKey(req.acc));
-    return v;
+    // (Its script couldn't be fetched: every request waiting is told once.)
+    worker().then(x => x.postMessage({ n: id, req }), e => { if (pending.has(id)) crash(String((e as Error)?.message ?? e)); });
   });
 }
 
@@ -85,6 +82,8 @@ export interface LocalGame {
   lex: Lex;
   /** My preferred rack order, as tile codes (kept across moves and reloads). */
   order?: number[];
+  /** Tiles drafted on the board as [cell, boardCode] pairs (kept across closes and reloads). */
+  draft?: [number, number][];
   bot: string;              // the engine's bot spec ("static")
   /** The sealed deal (DESIGN §7c): shown as its commitment during the game, revealed at the end. */
   seal?: { commit: string; secret: string; cut: string };
@@ -205,9 +204,14 @@ export async function newBotGame(level: Level, seat?: number, even = true): Prom
   return id;
 }
 
-export async function save(g: LocalGame) {
-  await db.put('local', g, undefined, true);
+/** A game's record stored, its rack order and draft as they are in the database now (the board writes those itself): the
+ *  draft gone once my turn or the game ends — as a friend game's (apply.ts keep). */
+export async function save(g: LocalGame): Promise<LocalGame> {
+  const saved = (await db.update<LocalGame>('local', g.id, c => ({
+    ...g, order: c?.order ?? g.order, draft: g.over || (c?.myTurn && !g.myTurn) ? undefined : c?.draft,
+  }), true))!;
   send({ t: 'changed', game: g.id });
+  return saved;
 }
 
 export const loadGame = (id: string) => db.get<LocalGame>('local', id);
@@ -218,6 +222,7 @@ export function openGame(g: LocalGame): Promise<State> {
 }
 
 /** Why a saved game can't open, for players: refused by the rules (1 malformed, 2 another ruleset, 9/11 its draws) or
- *  its tables missing — an earlier version's game either way. */
-export const openError = (e: unknown) => typeof e === 'number' || /missing|404/.test(String(e))
+ *  its tables missing — an earlier version's game either way. (The app's own files missing is a deploy's doing, not the
+ *  game's: a reload mends it.) */
+export const openError = (e: unknown) => typeof e === 'number' || /^(?!\/assets\/).*(missing|404)/.test(String(e))
   ? 'This game was made by an earlier version of Rejoinder, which this one can’t open.' : 'This game couldn’t be opened (' + String(e) + ').';

@@ -1,0 +1,6 @@
+wss://nostr.data.haus	nostr.data.haus	strfry
+wss://nostr.overmind.lol	nostr.overmind.lol	nostr-rs-relay
+wss://nostr.sathoarder.com	nostr.sathoarder.com	strfry
+wss://purplerelay.com	purplerelay.com	strfry
+wss://relay.minibolt.info	relay.minibolt.info	nostr-rs-relay
+wss://relay.nostr.net	relay.nostr.net	strfry

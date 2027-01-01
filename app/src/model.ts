@@ -91,6 +91,8 @@ export interface Game {
   unsent?: { at: number; seq: number };
   /** My preferred rack order, as tile codes (kept across moves and reloads, as a bot game's). */
   order?: number[];
+  /** Tiles drafted on the board as [cell, boardCode] pairs (kept across closes and reloads until played or recalled). */
+  draft?: [number, number][];
   /** The game's start for fetching every event of it (unix s: its Offer's signing time — `created` is when this device
    *  took it up, for an inviter possibly days after the Accept). */
   start?: number;
@@ -331,4 +333,4 @@ export const DEFAULT_NAME = 'Player';
 
 /** Names reach the screen: no control or bidi-override characters, at most NAME_MAX characters (the name fields' cap). */
 export const NAME_MAX = 32;
-export const cleanName = (s: string) => [...s.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g, '').trim()].slice(0, NAME_MAX).join('').trim() || 'Your opponent';
+export const cleanName = (s: string) => [...s.replace(/[\u0000-\u001f\u007f-\u009f\u200b\u200c\u200e\u200f\u202a-\u202e\u2060-\u206f\ufeff]|\u200d(?!\p{Extended_Pictographic})/gu, '').trim()].slice(0, NAME_MAX).join('').trim() || 'Your opponent';

@@ -97,8 +97,6 @@ function serviceWorker(): Plugin {
       });
     },
     async generateBundle(_opts, bundle) {
-      // (Not the link-preview image — crawlers fetch it — nor Cloudflare Pages' `_headers` config.)
-      const pub = readdirSync(fileURLToPath(new URL('./public', import.meta.url))).filter(f => f !== 'og.png' && !f.startsWith('_'));
       // The current referee too: a push handler and offline starts load it from this cache.
       const ref = process.env.VITE_REFEREE?.replace(/^\//, '');
       // The solo build (P0a) also the engine, word lists and leave table bot games load (scripts/lexicon.mjs), so it plays
@@ -111,20 +109,30 @@ function serviceWorker(): Plugin {
       // (With the rungs' tier file, every bot plays offline; with the puzzle packs and their graphs, the puzzle.)
       const bot = [...new Set([lex.graph, lex.leaves, lex.vulgar, lex.weak, lex.tiers, ...(lex.puzzles ?? []).flatMap((p: { pack: string; graph: string }) => [p.pack, p.graph])])]
         .filter((x): x is string => !!x).map(f => `d/${f}`);
-      // The accounting module new games name (DESIGN §6b): bot games steer through it, offline too.
-      bot.push(`e/${readFileSync(fileURLToPath(new URL('../crates/engine/accounting.pinned', import.meta.url)), 'utf8').trim()}/accounting.wasm.gz`);
+      // The accounting module new games name (DESIGN §6b): bot games steer through it, offline too (placed right after the
+      // word graph and deferred view chunks in `later` — sw.ts precache).
+      bot.splice(1, 0, `e/${readFileSync(fileURLToPath(new URL('../crates/engine/accounting.pinned', import.meta.url)), 'utf8').trim()}/accounting.wasm.gz`);
       const assets = Object.keys(bundle).filter(f => !f.endsWith('.map'));
-      const engine = assets.filter(f => /engine/i.test(f));
-      // Network builds: the lazy screens (About, Words, the QR code, the puzzle) and the notification blocklist go later
-      // too — the game screen asks for them before a notification can matter.
-      const lazyChunks = assets.filter(f => /\/(About|Words|Qr|Puzzle)-[^/]*\.js$/.test(f));
       // (And the recovery phrase's word list — data/d's `wordlist`: Settings shows the phrase, or reads one typed, offline.)
       const dataD = fileURLToPath(new URL('../data/d', import.meta.url));
       const wordlists = net ? readdirSync(dataD).flatMap(h => {
         try { const m = JSON.parse(readFileSync(`${dataD}/${h}/manifest.json`, 'utf8')); return m.kind === 'wordlist' ? [`d/${h}/${m.file}`] : []; } catch { return []; }
       }) : [];
-      const later = net ? [...engine, ...lazyChunks, ...bot, ...wordlists, ...(lex.blocklist ? [`d/${lex.blocklist}`] : [])] : [];
-      const now = [...assets.filter(f => !later.includes(f)), ...pub, ...(ref ? [ref] : []), ...(net ? [] : bot)];
+      // Walk entry + main.tsx's initial boot dynamicImports (and all static imports transitively) so __PRECACHE__ never
+      // misses a boot dependency and every lazy route/dialog chunk defers automatically.
+      const bootChunks = new Set<string>();
+      const q: string[] = [];
+      for (const [f, item] of Object.entries(bundle)) if (item.type === 'chunk' && item.isEntry) q.push(f, ...item.dynamicImports);
+      while (q.length) {
+        const f = q.pop()!;
+        if (bootChunks.has(f)) continue;
+        bootChunks.add(f);
+        const item = bundle[f];
+        if (item?.type === 'chunk') q.push(...item.imports);
+      }
+      const deferredJs = assets.filter(f => bundle[f]?.type === 'chunk' && !bootChunks.has(f));
+      const later = net ? [...new Set([...bot.slice(0, 1), ...deferredJs, ...bot.slice(1), ...assets.filter(f => /engine/i.test(f)), ...wordlists, ...(lex.blocklist ? [`d/${lex.blocklist}`] : [])])] : [];
+      const now = [...assets.filter(f => !later.includes(f)), ...(ref ? [ref] : []), ...(net ? [] : bot)];
       // (A page asks for the rest from Home and the game screen: sw.ts __PRECACHE_LATER__.)
       this.emitFile({ type: 'asset', fileName: 'sw.js', source: await bundleSw(mode, ['./', ...now], later) });
     },
@@ -157,6 +165,8 @@ export default defineConfig({
   cacheDir: process.env.VITE_CACHE_DIR ?? 'node_modules/.vite',
   define: { __PRECACHE__: '[]', __PRECACHE_LATER__: '[]' },
   server: { fs: { allow: ['..', '../crates'] } },
-  build: { target: 'es2022', sourcemap: false },
+  // modulePreload off for WebKit bug 270357 (a failed modulepreload sticks in memory across reloads; fixed 2026-10-10,
+  // recheck once stable Safari ships it — main.tsx imports `phrase` beside App so there is no extra round trip).
+  build: { target: 'es2022', sourcemap: false, modulePreload: false },
   worker: { format: 'es' },
 });
